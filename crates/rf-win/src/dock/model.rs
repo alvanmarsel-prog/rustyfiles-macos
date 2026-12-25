@@ -58,6 +58,8 @@ pub struct PinnedApp {
 /// A place the dock links to after the apps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
+    Launchpad,
+    Settings,
     RecycleBin,
     Downloads,
     TaskManager,
@@ -84,6 +86,8 @@ impl Place {
     /// The shell parsing name the icon is asked with.
     pub fn icon_source(self) -> IconSource {
         match self {
+            Place::Launchpad => IconSource::Shell("shell:AppsFolder".into()),
+            Place::Settings => IconSource::Shell("shell:ControlPanelFolder".into()),
             Place::RecycleBin => IconSource::Shell("shell:RecycleBinFolder".into()),
             Place::Downloads => match crate::known::KnownFolder::Downloads.path() {
                 Some(p) => IconSource::File(p),
@@ -97,6 +101,8 @@ impl Place {
     /// Downloads folder's path.
     pub fn open_argument(self) -> String {
         match self {
+            Place::Launchpad => "launchpad".into(),
+            Place::Settings => "--settings=overview".into(),
             Place::RecycleBin => "shell:RecycleBinFolder".into(),
             Place::Downloads => crate::known::KnownFolder::Downloads.path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "shell:Downloads".into()),
             Place::TaskManager => "taskmgr".into(),
@@ -547,6 +553,7 @@ impl HiddenPlaces {
 
     pub fn hides(self, place: Place) -> bool {
         match place {
+            Place::Launchpad | Place::Settings => false,
             Place::RecycleBin => self.recycle_bin,
             Place::Downloads => self.downloads,
             // (Task Manager is gated only by its own switch, see `shape`.)

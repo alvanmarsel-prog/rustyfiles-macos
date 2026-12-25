@@ -1,3 +1,19 @@
+> [!NOTE]
+> ### 🍎 RustyFiles — macOS 27 Golden Gate / Liquid Glass Edition (Fork para Windows 11)
+>
+> Este repositorio es un **fork personalizado** del proyecto original **[rustyfiles](https://github.com/gelenmedya/rustyfiles)**, creado y mantenido por **Özer Güzel ([`@gelenmedya`](https://github.com/gelenmedya))** bajo la [Licencia MIT](LICENSE).
+>
+> **Todos los créditos del motor principal, rendimiento nativo en Rust/GPUI, HyperGlass, sistema de archivos, DirectLook y arquitectura base pertenecen íntegramente a su autor original [Özer Güzel (`gelenmedya`)](https://github.com/gelenmedya) — [rustyfiles.com](https://rustyfiles.com).**
+>
+> #### Novedades de esta edición (`macos-edition`)
+> - **Finder estilo macOS 27** sobre el motor de RustyFiles (barra de herramientas con cápsulas, pestañas y ventanas independientes, selección Azul Apple en Iconos / Lista / Columnas Miller, menú contextual y botón `•••` completos, renombrado atómico optimizado en Finder y Escritorio).
+> - **Barra de Menús Universal superior** con menús dinámicos (Finder nativo, Win32 `HMENU`, UI Automation y respaldo universal), buscador de comandos en `Ayuda`, indicadores de privacidad (Micrófono/Cámara), controles independientes de Wi-Fi, Bluetooth, Sonido, Batería y Centro de Control con cambio directo en un clic, además de HUD Liquid Glass para teclas `Fn`.
+> - **Dock macOS + Launchpad (`Aplicaciones`)**: Finder anclado al inicio, Launchpad con curación por categorías, reordenamiento por arrastre, cambio de categoría por arrastre o clic derecho, arrastre al Dock y modo edición; `Ajustes del Sistema` independiente y `Descargas | Papelera` al extremo derecho.
+> - **Animaciones GPU de minimizado y restauración** configurables (`Aladino`, `Escala`, `Succión`, `Windows`, con `Shift + clic` en cámara lenta) y control deslizante continuo de tamaño del Dock (`50%–150%`).
+> - **`Ajustes del Sistema` independiente estilo macOS** controlando Wi-Fi, Bluetooth, Core Audio, Energía/Batería, Privacidad, Apariencia, Dock y Finder en tiempo real, 100 % en modo usuario sin modificar binarios de Windows.
+>
+> ---
+
 <p align="center">
   <b>English</b> ·
   <a href="README.zh-CN.md">简体中文</a> ·

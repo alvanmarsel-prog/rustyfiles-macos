@@ -154,6 +154,7 @@ mod settings_spec;
 mod spring_load;
 mod suggest;
 mod notices;
+mod macos_settings;
 mod settings_view;
 mod share;
 #[cfg(windows)]

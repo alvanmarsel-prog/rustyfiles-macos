@@ -1561,6 +1561,15 @@ impl FolderView {
         };
         input.focus(window, cx);
         input.set_selected_range(name_at..name_at + sel_end, cx);
+        // Re-apply focus & stem selection on the next frame so triggers from popup context menus
+        // or fresh layout passes never lose keyboard focus (same guard as DesktopView::begin_rename_of).
+        let sel_range = name_at..name_at + sel_end;
+        cx.on_next_frame(window, move |this, window, cx| {
+            if let Some((_, inp)) = this.renaming.clone() {
+                inp.focus(window, cx);
+                inp.set_selected_range(sel_range, cx);
+            }
+        });
         self.set_renaming(Some((ei, input)), Some(sub));
         cx.notify();
     }
@@ -1729,6 +1738,11 @@ impl FolderView {
                         other => {
                             if let Ok(Err(e)) = other {
                                 log::warn!("rename: {e:#}");
+                                let why = crate::shellless::op_failure_text(&e);
+                                let msg = format!("{old} → {n2}\n\n{why}");
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    crate::prompt::notice(crate::t!("Yeniden adlandır"), msg, window, cx);
+                                });
                             }
                             // nothing to wait for
                             let _ = this.update(cx, |v, cx| v.rename_failed(cx));

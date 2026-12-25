@@ -65,6 +65,7 @@ pub fn start(right: Entity<RightIsland>, cx: &mut App) {
                     if before != Some(now) {
                         cx.update_global::<SysState, _>(|s, _| s.battery = now);
                         right.update(cx, |_, cx| cx.notify());
+                        super::menubar::refresh_appearance(cx);
                     }
                     before != Some(now)
                 });
@@ -86,6 +87,7 @@ pub fn start(right: Entity<RightIsland>, cx: &mut App) {
                     Event::Power(b) => s.battery = b,
                 });
                 right.update(cx, |_, cx| cx.notify());
+                super::menubar::refresh_appearance(cx);
             });
         }
     })

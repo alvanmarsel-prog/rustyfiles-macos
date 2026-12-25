@@ -3,7 +3,7 @@
 use gpui::{AnyElement, App, Div, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
     RenderOnce, Role, SharedString, Stateful, StatefulInteractiveElement, Styled, TitlebarOptions,
     Window, WindowButton, WindowButtonLayout, WindowControlArea, WindowControls, WindowDecorations,
-    WindowOptions, point, rgb, transparent_black};
+    WindowOptions, div, point, px, rgb, rgba, transparent_black};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use gpui::MouseButton;
 
@@ -46,6 +46,75 @@ pub struct TitleBar {
     pub labels: Labels,
     pub height: Pixels,
     pub content: AnyElement,
+    pub macos_traffic_lights: bool,
+}
+
+const MACOS_TRAFFIC_LIGHTS: WindowButtonLayout = WindowButtonLayout {
+    left: [Some(WindowButton::Close), Some(WindowButton::Minimize), Some(WindowButton::Maximize)],
+    right: [None; gpui::MAX_BUTTONS_PER_SIDE],
+};
+
+fn traffic_light_colors(button: WindowButton, active: bool) -> (Hsla, Hsla, Hsla, &'static str) {
+    let (fill, border, glyph, symbol) = match button {
+        WindowButton::Close => (rgb(0xFF5F57).into(), rgb(0xE0443E).into(), rgb(0x4D0000).into(), "×"),
+        WindowButton::Minimize => (rgb(0xFEBC2E).into(), rgb(0xDEA123).into(), rgb(0x995700).into(), "−"),
+        WindowButton::Maximize => (rgb(0x28C840).into(), rgb(0x1AAB29).into(), rgb(0x006500).into(), "+"),
+    };
+    if active {
+        (fill, border, glyph, symbol)
+    } else {
+        (rgba(0x8E8E9366).into(), rgba(0x8E8E9344).into(), glyph, symbol)
+    }
+}
+
+fn traffic_light_button(button: WindowButton, labels: Labels, maximized: bool, active: bool) -> Stateful<Div> {
+    let (area, _, name) = labels.control(button, maximized);
+    let (fill, border, glyph, symbol) = traffic_light_colors(button, active);
+    let (hover_fill, hover_border, _, _) = traffic_light_colors(button, true);
+    let dot = div()
+        .size(px(12.))
+        .rounded_full()
+        .bg(fill)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(9.))
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(transparent_black())
+        .group_hover("traffic-lights", move |s| {
+            s.bg(hover_fill).border_color(hover_border).text_color(glyph)
+        })
+        .child(symbol);
+
+    let control = h_flex()
+        .id(button.id())
+        .role(Role::Button)
+        .aria_label(SharedString::new_static(name))
+        .w(px(20.))
+        .h_full()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .window_control_area(area)
+        .child(dot);
+
+    #[cfg(target_os = "linux")]
+    let control = control
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            match button {
+                WindowButton::Minimize => window.minimize_window(),
+                WindowButton::Maximize => window.zoom_window(),
+                WindowButton::Close => window.remove_window(),
+            }
+        });
+    control
 }
 
 const STANDARD: WindowButtonLayout = WindowButtonLayout {
@@ -140,13 +209,21 @@ impl RenderOnce for TitleBar {
             Surface::Window { background, text, .. } => (background, text, caption::ICON.to_pixels(rem)),
             Surface::Overlay => (caption::OVERLAY, gpui::white(), caption::OVERLAY_ICON),
         };
-        let layout = layout(window, cx);
+        let use_traffic_lights = self.macos_traffic_lights && !cfg!(target_os = "macos");
+        let layout = if use_traffic_lights { Some(MACOS_TRAFFIC_LIGHTS) } else { layout(window, cx) };
         let mut controls = window.window_controls();
         controls.minimize &= window.is_minimizable();
         controls.maximize &= window.is_resizable();
         let maximized = window.is_maximized();
+        let active = window.is_window_active();
         let buttons = |group| {
-            visible(group, controls).map(move |b| self.surface.button(b, self.labels, maximized, side))
+            visible(group, controls).map(move |b| {
+                if use_traffic_lights {
+                    traffic_light_button(b, self.labels, maximized, active)
+                } else {
+                    self.surface.button(b, self.labels, maximized, side)
+                }
+            })
         };
         // GPUI mirrors the entire row, including the inset and the button order.
         let mut bar = h_flex().id("title-bar").w_full().flex_shrink_0().h(self.height)
@@ -161,6 +238,8 @@ impl RenderOnce for TitleBar {
         if cfg!(target_os = "macos") {
             bar = if window.is_layout_rtl() { bar.pr(caption::TRAFFIC_LIGHTS) } else { bar.pl(caption::TRAFFIC_LIGHTS) };
             start = Pixels::ZERO;
+        } else if use_traffic_lights {
+            start = px(6.);
         } else if cfg!(target_os = "linux") {
             bar = bar.pl(start);
             start = Pixels::ZERO;
@@ -169,7 +248,19 @@ impl RenderOnce for TitleBar {
             .pl(self.surface.drag_inset(start, window.is_fullscreen(), rem))
             .window_control_area(WindowControlArea::Drag);
         if let Some(layout) = layout {
-            bar = bar.children(buttons(layout.left));
+            if use_traffic_lights {
+                let lights = h_flex()
+                    .group("traffic-lights")
+                    .h_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .pl(px(10.))
+                    .pr(px(4.))
+                    .children(buttons(layout.left));
+                bar = bar.child(lights);
+            } else {
+                bar = bar.children(buttons(layout.left));
+            }
         }
         #[cfg(target_os = "linux")]
         let drag = if layout.is_some() && controls.window_menu {

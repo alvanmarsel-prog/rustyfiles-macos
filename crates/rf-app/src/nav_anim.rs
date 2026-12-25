@@ -33,8 +33,8 @@ impl NavTransition {
     /// Total animation duration in milliseconds.
     pub const fn duration_ms(self) -> u64 {
         match self {
-            Self::BottomToTop | Self::TopToBottom => 220,
-            Self::RightToLeft | Self::LeftToRight => 200,
+            Self::BottomToTop | Self::TopToBottom => 185,
+            Self::RightToLeft | Self::LeftToRight => 170,
         }
     }
 
@@ -64,8 +64,8 @@ pub struct NavFrame {
     pub opacity: f32,
 }
 
-const SLIDE_X_PX: f32 = 28.0;
-const SLIDE_Y_PX: f32 = 24.0;
+const SLIDE_X_PX: f32 = 20.0;
+const SLIDE_Y_PX: f32 = 16.0;
 /// Opacity finishes in the first 45% of the transition so labels read crisply while the slide glides to rest.
 const FADE_PORTION: f32 = 0.45;
 

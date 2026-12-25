@@ -811,6 +811,7 @@ pub fn page_from_arg(name: &str) -> Page {
 /// Opens what a `--settings=<address>#<id>` argument names (design 4.13): the row's own page when the id names a known row (its
 /// title is marked at the next draw), else the address's page; `--settings=` alone leaves Settings where it was last (4.2).
 pub fn open_link(arg: &str, cx: &mut App) {
+    crate::macos_settings::open_section_arg(arg);
     let (place, title) = link_place(arg);
     if let Some(place) = place {
         open_place(place, cx);
@@ -1747,6 +1748,9 @@ fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&s
 
 /// `lens_owner`: this page owns the window's settings lens (see `FolderView::lens_owner`); only then is the selected entry glass.
 pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, scroll: &ScrollHandle) -> AnyElement {
+    if cx.global::<Settings>().macos_menubar_enabled && !crate::macos_settings::is_advanced() {
+        return crate::macos_settings::render(p, window, cx, scroll);
+    }
     use rf_ui::input::InputState;
     mark_link(p, window, cx);
     // (which add-ons have a page: read again off this thread when one was installed or removed)
@@ -1835,6 +1839,30 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     let (box_in_nav, box_in_page) = search_box_places(strip, at.sub);
     if !strip {
         nav = nav.child(typography::TITLE.apply(div()).px(space::SM).pb(space::MD).child(t!("Ayarlar")));
+        if s.macos_menubar_enabled && crate::macos_settings::is_advanced() {
+            nav = nav.child(
+                h_flex()
+                    .id("back-to-macos-settings")
+                    .h(px(28.))
+                    .px_2()
+                    .mb_2()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded_full()
+                    .bg(p.selection)
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.accent)
+                    .cursor_pointer()
+                    .hover(|h| h.bg(p.hover))
+                    .on_click(|_, _, cx| {
+                        crate::macos_settings::set_advanced(false);
+                        cx.refresh_windows();
+                    })
+                    .child(Icon::new(L::ChevronLeft).size(px(13.)))
+                    .child("Volver a Ajustes macOS"),
+            );
+        }
     }
     if box_in_nav {
         nav = nav.child(crate::text_menu::search(&search, p).mt_0p5().mb(rems(0.5625)));

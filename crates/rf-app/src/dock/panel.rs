@@ -95,6 +95,8 @@ trait Hooks {
     fn field_context_menu(&self, _screen_pos: Point<Pixels>, _cx: &mut App) {}
     /// The Start panel's power menu opens with it (the desktop's Alt+F4, issue 4166); only the Start panel has one.
     fn show_power_menu(&self, _cx: &mut App) {}
+    /// Synchronously switches the focused Top Menu Bar popover mode on `CcView` (no-op for other panels).
+    fn set_solo(&self, _solo: Option<super::control_centre::SoloView>, _cx: &mut App) {}
     /// The dock ends: the window goes with it.
     fn remove(&self, cx: &mut App);
 }
@@ -155,6 +157,9 @@ struct PanelHost {
     /// `open_panel` makes it the active monitor of the pop-ups (`host::force_active`) and everything the panel asks about the islands
     /// (their glass, the work area, the unit) is then about that monitor's dock.
     want_mon: MonId,
+    /// Optional logical X coordinate of the Top Menu Bar icon that opened the active popover,
+    /// so Wi-Fi, Bluetooth, Sound, Battery, and Control Center align individually under their own icon.
+    menubar_anchor_x: Option<f32>,
 }
 
 impl Global for PanelHost {}
@@ -191,6 +196,7 @@ fn host_global(cx: &mut App) -> &mut PanelHost {
             clicked_at: None,
             made_for_click: false,
             want_mon: MonId::HOME,
+            menubar_anchor_x: None,
         });
     }
     cx.global_mut::<PanelHost>()
@@ -317,10 +323,14 @@ impl Hooks for CcHooks {
         let _ = self.handle.update(cx, |v, window, cx| v.on_hidden(window, cx));
     }
     fn size(&self, cx: &App) -> (f32, f32) {
-        (super::cc_model::WIDTH, self.view.read(cx).height(cx))
+        let v = self.view.read(cx);
+        (v.width(cx), v.height(cx))
     }
     fn redraw(&self, cx: &mut App) {
         let _ = self.handle.update(cx, |_, window, _| window.refresh());
+    }
+    fn set_solo(&self, solo: Option<super::control_centre::SoloView>, cx: &mut App) {
+        let _ = self.handle.update(cx, |v, _, cx| v.apply_solo(solo, cx));
     }
     fn remove(&self, cx: &mut App) {
         let _ = self.handle.update(cx, |v, window, cx| {
@@ -473,7 +483,39 @@ pub const CONTROL_CENTRE_ID: PanelId = PanelId::CONTROL_CENTRE;
 
 /// The right island's network or volume symbol: opens the control centre, closes it when it is the open one.
 pub fn toggle_control_centre_on(mon: MonId, cx: &mut App) {
+    host_global(cx).menubar_anchor_x = None;
+    super::control_centre::ask_solo(None, cx);
     more::toggle_made(PanelId::CONTROL_CENTRE, mon, cx);
+}
+
+/// Clears any per-icon Top Menu Bar horizontal anchor (used by Calendar, Notifications, and Tray overflow).
+pub fn clear_menubar_anchor(cx: &mut App) {
+    host_global(cx).menubar_anchor_x = None;
+}
+
+/// Opens, switches, or closes a focused macOS Top Menu Bar popover (`Wi-Fi`, `Bluetooth`, `Sound`, `Battery`,
+/// or `None` for the full Control Center) anchored cleanly under the clicked Menu Bar icon.
+pub fn toggle_menubar_popover(solo: Option<super::control_centre::SoloView>, anchor_x: Option<f32>, cx: &mut App) {
+    let cc_open = panel(cx).is_some_and(|p| p.open == Some(PanelId::CONTROL_CENTRE));
+    if cc_open {
+        if super::control_centre::current_solo(cx) == solo {
+            close(CloseCause::Button, cx);
+            return;
+        }
+        // Switch directly between popovers (e.g. Wi-Fi -> Bluetooth -> Sound -> Battery -> Control Center) in one click!
+        host_global(cx).menubar_anchor_x = anchor_x;
+        if let Some(hooks) = panel(cx).and_then(|p| p.slot(PanelId::CONTROL_CENTRE)).map(|s| s.hooks.clone()) {
+            hooks.set_solo(solo, cx);
+        } else {
+            super::control_centre::ask_solo(solo, cx);
+        }
+        place_again(PanelId::CONTROL_CENTRE, cx);
+        redraw(PanelId::CONTROL_CENTRE, cx);
+        return;
+    }
+    host_global(cx).menubar_anchor_x = anchor_x;
+    super::control_centre::ask_solo(solo, cx);
+    more::toggle_made(PanelId::CONTROL_CENTRE, MonId::HOME, cx);
 }
 
 /// A right click on the right island's volume symbol with the menu switch off: the control centre with its list of output devices
@@ -561,10 +603,35 @@ fn centred_for_start(kind: Kind, rect: Rect, work: Rect, cx: &App) -> Rect {
     if kind == Kind::Left && host::start_in_middle(cx) { geo::centred_in(rect, work) } else { rect }
 }
 
+fn place_under_menubar(bar: Rect, size: (f32, f32), scale: f32, work: Rect, anchor_x: Option<f32>) -> Rect {
+    let gap_y = (6.0 * scale).round() as i32;
+    let margin_x = (8.0 * scale).round() as i32;
+    let w = (size.0 * scale).round().clamp(1.0, (work.width() - margin_x * 2).max(1) as f32) as i32;
+    let avail_h = (work.bottom - bar.bottom - gap_y - margin_x).max(120);
+    let h = (size.1 * scale).round().clamp(1.0, avail_h as f32) as i32;
+    let top = bar.bottom + gap_y;
+    let min_left = work.left + margin_x;
+    let max_left = (bar.right - w - margin_x).max(min_left);
+    let left = match anchor_x {
+        Some(ax) => {
+            let center_px = bar.left + (ax * scale).round() as i32;
+            (center_px - w / 2).clamp(min_left, max_left)
+        }
+        None => max_left,
+    };
+    Rect::from_xywh(left, top, w, h)
+}
+
 /// Where a panel of `size` stands above the island `kind`. A panel that grows keeps the place its grown glass is counted from. An
 /// ordinary one also stands clear of the other islands. The middle island is taller than a side one. A wide panel placed from the
 /// side island alone overlapped its top (issue 2492).
 fn placed(kind: Kind, glass: Rect, size: (f32, f32), scale: f32, side: Side, work: Rect, grows: bool, cx: &App) -> Rect {
+    if kind == Kind::Right
+        && let Some(bar) = super::menubar::bar_rect(cx)
+    {
+        let anchor_x = panel(cx).and_then(|p| p.menubar_anchor_x);
+        return place_under_menubar(bar, size, scale, work, anchor_x);
+    }
     let edge = host::dock_edge(cx);
     let rect = centred_for_start(kind, geo::place_on_edge(glass, size, scale, side, work, edge), work, cx);
     if grows {
@@ -654,7 +721,12 @@ fn open_panel(id: PanelId, cx: &mut App) {
     let size = hooks.size(cx);
     let panel_rect = centred_for_start(kind, geo::place_on_edge(glass, size, scale, side, work, host::dock_edge(cx)), work, cx);
     // (not where the grown glass would lie under another island: that screen opens the panel the ordinary way, see `grow_host::fits`)
-    let grow_cfg = grow_host::config(id, kind, cx).filter(|_| !host::vertical(cx)).filter(|cfg| grow_host::fits(*cfg, glass, panel_rect, scale, cx));
+    let under_menubar = kind == Kind::Right && super::menubar::bar_rect(cx).is_some();
+    let grow_cfg = if under_menubar {
+        None
+    } else {
+        grow_host::config(id, kind, cx).filter(|_| !host::vertical(cx)).filter(|cfg| grow_host::fits(*cfg, glass, panel_rect, scale, cx))
+    };
     // (a panel that grows gives up its own bottom row, the island's row is its bottom row: placed with the smaller height)
     let panel_rect = match grow_cfg {
         Some(cfg) => placed(kind, glass, grow_host::panel_size(cfg, size), scale, side, work, true, cx),
@@ -818,7 +890,8 @@ fn refit(id: PanelId, size: Option<(f32, f32)>, cx: &mut App) {
     let Some((scale, work)) = host::monitor_work(cx) else { return };
     let Some(glass) = host::current_glass_rect(kind, cx) else { return };
     let size = size.unwrap_or_else(|| hooks.size(cx));
-    let grow_cfg = grow_host::cfg_of(id, cx);
+    let under_menubar = kind == Kind::Right && super::menubar::bar_rect(cx).is_some();
+    let grow_cfg = if under_menubar { None } else { grow_host::cfg_of(id, cx) };
     // The islands may have moved since the panel opened (a pinned or launched app widens the middle island): the grown glass is checked
     // again against them, with the same rule the opening used. One that now lies under another island cannot stay: the panel is put
     // away at once (a deferred close: this can run inside the panel's own update, which must not be re-entered).
@@ -939,7 +1012,13 @@ fn watch_once(serial: u64, cx: &mut App) -> bool {
     let rect = grow_host::visible_rect(cx).unwrap_or(rect);
     // (and the island stays above it: the panel's window covers the island's row, and a panel that was activated again is on top)
     grow_host::keep_island_above(cx);
-    let keep = host::visible_glass_rect(kind, cx).unwrap_or_default();
+    let keep = if kind == Kind::Right {
+        super::menubar::bar_rect(cx)
+            .or_else(|| host::visible_glass_rect(kind, cx))
+            .unwrap_or_default()
+    } else {
+        host::visible_glass_rect(kind, cx).unwrap_or_default()
+    };
     let fg = rf_win::dock::foreground_root();
     let front = fg == hwnd;
     let down = geo::any_button_down();
@@ -966,7 +1045,8 @@ fn watch_once(serial: u64, cx: &mut App) -> bool {
     // release, issue 313)
     let at = geo::cursor();
     let on_start_corner = kind == Kind::Left && at.is_some_and(|(x, y)| rf_win::dock::corners::hit(host::active(cx).0, rf_win::dock::corners::Corner::Start, x, y));
-    let outside = !on_start_corner && at.is_some_and(|c| geo::outside_click(was_down, down, c, rect, keep));
+    let on_menubar = kind == Kind::Right && at.is_some_and(|(x, y)| super::menubar::bar_rect(cx).is_some_and(|r| r.contains(x, y)));
+    let outside = !on_start_corner && !on_menubar && at.is_some_and(|c| geo::outside_click(was_down, down, c, rect, keep));
     {
         let p = cx.global_mut::<PanelHost>();
         p.been_front |= front;

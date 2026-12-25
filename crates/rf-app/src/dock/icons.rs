@@ -234,6 +234,317 @@ pub fn to_image(bgra: rf_win::thumbs::Bgra) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
+/// Crisp, supersampled macOS Finder squircle icon (two-tone Apple Blue / Frost White smiling face
+/// with dimensional nose fold and Liquid Glass specular highlight), rendered once and cached.
+pub fn macos_finder_icon() -> Arc<RenderImage> {
+    static FINDER: OnceLock<Arc<RenderImage>> = OnceLock::new();
+    FINDER
+        .get_or_init(|| {
+            const SIZE: u32 = 192;
+            let mut data = vec![0u8; (SIZE * SIZE * 4) as usize];
+
+            // Pre-sample the smile quadratic Bezier for exact smooth distance
+            const SMILE_STEPS: usize = 48;
+            let mut smile_pts = [(0.0f32, 0.0f32); SMILE_STEPS + 1];
+            for (i, slot) in smile_pts.iter_mut().enumerate() {
+                let t = i as f32 / SMILE_STEPS as f32;
+                let omt = 1.0 - t;
+                let x = omt * omt * 0.255 + 2.0 * omt * t * 0.50 + t * t * 0.745;
+                let y = omt * omt * 0.655 + 2.0 * omt * t * 0.850 + t * t * 0.655;
+                *slot = (x, y);
+            }
+
+            let dist_seg = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
+                let vx = bx - ax;
+                let vy = by - ay;
+                let wx = px - ax;
+                let wy = py - ay;
+                let len2 = vx * vx + vy * vy;
+                let t = if len2 > 1e-8 { ((wx * vx + wy * vy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+                let dx = px - (ax + t * vx);
+                let dy = py - (ay + t * vy);
+                (dx * dx + dy * dy).sqrt()
+            };
+
+            let capsule_dist = |px: f32, py: f32, cx: f32, cy: f32, hh: f32, r: f32| -> f32 {
+                let dy = (py - cy).abs() - hh;
+                let dx = (px - cx).abs();
+                let qy = dy.max(0.0);
+                (dx * dx + qy * qy).sqrt() - r
+            };
+
+            let sample = |u: f32, v: f32| -> [f32; 4] {
+                // Apple continuous squircle centered at (0.5, 0.5), radius 0.455
+                let nx = ((u - 0.5) / 0.455).abs();
+                let ny = ((v - 0.5) / 0.455).abs();
+                let p = 4.6f32;
+                let sq = (nx.powf(p) + ny.powf(p)).powf(1.0 / p);
+                if sq > 1.02 {
+                    return [0.0, 0.0, 0.0, 0.0];
+                }
+                let mask = ((1.0 - sq) / 0.016 + 0.5).clamp(0.0, 1.0);
+                if mask <= 0.0 {
+                    return [0.0, 0.0, 0.0, 0.0];
+                }
+
+                let t_y = ((v - 0.045) / 0.91).clamp(0.0, 1.0);
+
+                // Left half (Apple Finder Blue gradient)
+                let (lr, lg, lb) = if t_y < 0.5 {
+                    let s = t_y * 2.0;
+                    (82.0 + (26.0 - 82.0) * s, 198.0 + (136.0 - 198.0) * s, 255.0 + (252.0 - 255.0) * s)
+                } else {
+                    let s = (t_y - 0.5) * 2.0;
+                    (26.0 + (15.0 - 26.0) * s, 136.0 + (100.0 - 136.0) * s, 252.0 + (238.0 - 252.0) * s)
+                };
+
+                // Right half (Luminous macOS Frost White gradient)
+                let (rr, rg, rb) = if t_y < 0.5 {
+                    let s = t_y * 2.0;
+                    (248.0 + (228.0 - 248.0) * s, 252.0 + (242.0 - 252.0) * s, 255.0)
+                } else {
+                    let s = (t_y - 0.5) * 2.0;
+                    (228.0 + (194.0 - 228.0) * s, 242.0 + (223.0 - 242.0) * s, 255.0)
+                };
+
+                // Finder nose & face center split
+                let nose_y = 0.565f32;
+                let split_x = if v <= nose_y {
+                    let s = ((v - 0.045) / (nose_y - 0.045)).clamp(0.0, 1.0);
+                    0.542 - 0.102 * s.powf(0.88)
+                } else {
+                    let s = ((v - nose_y) / (0.955 - nose_y)).clamp(0.0, 1.0);
+                    0.525 - 0.035 * s.powf(0.90)
+                };
+
+                let right_blend = ((u - split_x) / 0.008 + 0.5).clamp(0.0, 1.0);
+                let mut r = lr * (1.0 - right_blend) + rr * right_blend;
+                let mut g = lg * (1.0 - right_blend) + rg * right_blend;
+                let mut b = lb * (1.0 - right_blend) + rb * right_blend;
+
+                // Subtle dimensional shadow along the seam and under the nose shelf
+                if u > split_x && u < split_x + 0.032 {
+                    let sh = (1.0 - (u - split_x) / 0.032).powi(2) * 0.13;
+                    r *= 1.0 - sh;
+                    g *= 1.0 - sh * 0.85;
+                    b *= 1.0 - sh * 0.65;
+                }
+                if v > nose_y && v < nose_y + 0.028 && u > 0.435 && u < 0.530 {
+                    let sh = (1.0 - (v - nose_y) / 0.028).powi(2) * 0.22;
+                    r *= 1.0 - sh;
+                    g *= 1.0 - sh * 0.90;
+                    b *= 1.0 - sh * 0.70;
+                }
+
+                // Subtle nose horizontal ridge anti-aliased edge
+                let nose_ridge = if v >= nose_y - 0.004 && v <= nose_y + 0.004 && u >= 0.440 && u <= 0.525 {
+                    0.10 * (1.0 - ((v - nose_y).abs() / 0.004))
+                } else {
+                    0.0
+                };
+                r *= 1.0 - nose_ridge;
+                g *= 1.0 - nose_ridge;
+                b *= 1.0 - nose_ridge * 0.7;
+
+                // Crisp dark-navy Finder eyes + smile
+                let d_eye_l = capsule_dist(u, v, 0.305, 0.365, 0.036, 0.026);
+                let d_eye_r = capsule_dist(u, v, 0.695, 0.365, 0.036, 0.026);
+                let mut d_smile = 10.0f32;
+                for seg in smile_pts.windows(2) {
+                    let d = dist_seg(u, v, seg[0].0, seg[0].1, seg[1].0, seg[1].1);
+                    if d < d_smile {
+                        d_smile = d;
+                    }
+                }
+                d_smile -= 0.023;
+
+                let d_feat = d_eye_l.min(d_eye_r).min(d_smile);
+                let feat_alpha = ((-d_feat) / 0.008 + 0.5).clamp(0.0, 1.0);
+                if feat_alpha > 0.0 {
+                    let (fr, fg, fb) = (18.0f32, 36.0f32, 62.0f32);
+                    r = r * (1.0 - feat_alpha) + fr * feat_alpha;
+                    g = g * (1.0 - feat_alpha) + fg * feat_alpha;
+                    b = b * (1.0 - feat_alpha) + fb * feat_alpha;
+                }
+
+                // macOS Liquid Glass specular rim (brightest at top edge)
+                if sq > 0.925 {
+                    let rim = ((sq - 0.925) / 0.075).clamp(0.0, 1.0);
+                    let top_bias = (1.15 - t_y * 0.85).clamp(0.25, 1.0);
+                    let glow = rim * top_bias * 0.36;
+                    r = r + (255.0 - r) * glow;
+                    g = g + (255.0 - g) * glow;
+                    b = b + (255.0 - b) * glow;
+                }
+
+                [r, g, b, mask]
+            };
+
+            // 2x2 supersampling for razor-sharp retina anti-aliasing
+            for py in 0..SIZE {
+                for px in 0..SIZE {
+                    let mut acc = [0.0f32; 4];
+                    for sy in [0.25f32, 0.75] {
+                        for sx in [0.25f32, 0.75] {
+                            let s = sample((px as f32 + sx) / SIZE as f32, (py as f32 + sy) / SIZE as f32);
+                            // Premultiply before averaging for clean fringe-free edges
+                            acc[0] += s[0] * s[3];
+                            acc[1] += s[1] * s[3];
+                            acc[2] += s[2] * s[3];
+                            acc[3] += s[3];
+                        }
+                    }
+                    let a = (acc[3] * 0.25).clamp(0.0, 1.0);
+                    let idx = ((py * SIZE + px) * 4) as usize;
+                    if a > 1e-4 {
+                        let inv_a = 1.0 / acc[3];
+                        let r = (acc[0] * inv_a).clamp(0.0, 255.0) as u8;
+                        let g = (acc[1] * inv_a).clamp(0.0, 255.0) as u8;
+                        let b = (acc[2] * inv_a).clamp(0.0, 255.0) as u8;
+                        // GPUI RenderImage expects BGRA byte order
+                        data[idx] = b;
+                        data[idx + 1] = g;
+                        data[idx + 2] = r;
+                        data[idx + 3] = (a * 255.0).round() as u8;
+                    }
+                }
+            }
+
+            let buf = image::RgbaImage::from_raw(SIZE, SIZE, data).expect("finder icon buffer size");
+            Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
+        })
+        .clone()
+}
+
+/// Crisp, supersampled macOS System Settings squircle icon (brushed metallic silver housing,
+/// recessed dark steel well, and precision machined multi-tooth gear), rendered once and cached.
+pub fn macos_settings_icon() -> Arc<RenderImage> {
+    static SETTINGS: OnceLock<Arc<RenderImage>> = OnceLock::new();
+    SETTINGS
+        .get_or_init(|| {
+            const SIZE: u32 = 192;
+            let mut data = vec![0u8; (SIZE * SIZE * 4) as usize];
+
+            let sample = |u: f32, v: f32| -> [f32; 4] {
+                let nx = ((u - 0.5) / 0.455).abs();
+                let ny = ((v - 0.5) / 0.455).abs();
+                let p = 4.6f32;
+                let sq = (nx.powf(p) + ny.powf(p)).powf(1.0 / p);
+                if sq > 1.02 {
+                    return [0.0, 0.0, 0.0, 0.0];
+                }
+                let mask = ((1.0 - sq) / 0.016 + 0.5).clamp(0.0, 1.0);
+                if mask <= 0.0 {
+                    return [0.0, 0.0, 0.0, 0.0];
+                }
+
+                let dx = u - 0.5;
+                let dy = v - 0.5;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let angle = dy.atan2(dx);
+                let t_y = ((v - 0.045) / 0.91).clamp(0.0, 1.0);
+
+                // Brushed anodized aluminum baseplate (macOS System Settings)
+                let base_lum = 232.0 - t_y * 74.0;
+                let mut r = base_lum + 3.0;
+                let mut g = base_lum + 4.0;
+                let mut b = base_lum + 8.0;
+
+                // Subtle concentric circular recess ring
+                if dist < 0.395 {
+                    let well = ((0.395 - dist) / 0.010).clamp(0.0, 1.0);
+                    let well_lum = 62.0 + t_y * 34.0;
+                    r = r * (1.0 - well) + (well_lum) * well;
+                    g = g * (1.0 - well) + (well_lum + 3.0) * well;
+                    b = b * (1.0 - well) + (well_lum + 8.0) * well;
+                }
+
+                // Outer precision machined 18-tooth silver gear ring
+                let teeth = (angle * 18.0).cos();
+                let outer_r = 0.362 + 0.024 * teeth.clamp(-0.65, 0.65);
+                let inner_r = 0.238;
+                let in_outer = ((outer_r - dist) / 0.008 + 0.5).clamp(0.0, 1.0);
+                let out_inner = ((dist - inner_r) / 0.008 + 0.5).clamp(0.0, 1.0);
+                let gear_ring = in_outer * out_inner;
+
+                // 3 radial spokes connecting outer ring to hub (classic macOS Settings gear)
+                let spoke_wave = ((angle - std::f32::consts::FRAC_PI_2) * 3.0).cos();
+                let spoke_mask = if dist > 0.12 && dist < 0.255 {
+                    ((spoke_wave - 0.84) / 0.05).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+
+                // Center steel hub ring + dark inner spindle bore
+                let hub_outer = ((0.145 - dist) / 0.008 + 0.5).clamp(0.0, 1.0);
+                let hub_bore = ((dist - 0.068) / 0.008 + 0.5).clamp(0.0, 1.0);
+                let hub_ring = hub_outer * hub_bore;
+
+                let metal = gear_ring.max(spoke_mask).max(hub_ring);
+                if metal > 0.0 {
+                    // Conic brushed aluminum sheen
+                    let sheen = 0.5 + 0.5 * (angle * 2.0 + 0.8).cos();
+                    let m_lum = 192.0 + sheen * 42.0 - t_y * 32.0;
+                    let mr = (m_lum + 2.0).clamp(0.0, 255.0);
+                    let mg = (m_lum + 4.0).clamp(0.0, 255.0);
+                    let mb = (m_lum + 9.0).clamp(0.0, 255.0);
+                    r = r * (1.0 - metal) + mr * metal;
+                    g = g * (1.0 - metal) + mg * metal;
+                    b = b * (1.0 - metal) + mb * metal;
+                }
+
+                // Delicate inner bevel ring accent
+                let ring_line = (1.0 - ((dist - 0.295).abs() / 0.008)).clamp(0.0, 1.0) * 0.22;
+                r *= 1.0 - ring_line;
+                g *= 1.0 - ring_line;
+                b *= 1.0 - ring_line;
+
+                // Liquid Glass specular edge highlight
+                if sq > 0.925 {
+                    let rim = ((sq - 0.925) / 0.075).clamp(0.0, 1.0);
+                    let top_bias = (1.15 - t_y * 0.80).clamp(0.25, 1.0);
+                    let glow = rim * top_bias * 0.42;
+                    r = r + (255.0 - r) * glow;
+                    g = g + (255.0 - g) * glow;
+                    b = b + (255.0 - b) * glow;
+                }
+
+                [r, g, b, mask]
+            };
+
+            for py in 0..SIZE {
+                for px in 0..SIZE {
+                    let mut acc = [0.0f32; 4];
+                    for sy in [0.25f32, 0.75] {
+                        for sx in [0.25f32, 0.75] {
+                            let s = sample((px as f32 + sx) / SIZE as f32, (py as f32 + sy) / SIZE as f32);
+                            acc[0] += s[0] * s[3];
+                            acc[1] += s[1] * s[3];
+                            acc[2] += s[2] * s[3];
+                            acc[3] += s[3];
+                        }
+                    }
+                    let a = (acc[3] * 0.25).clamp(0.0, 1.0);
+                    let idx = ((py * SIZE + px) * 4) as usize;
+                    if a > 1e-4 {
+                        let inv_a = 1.0 / acc[3];
+                        let r = (acc[0] * inv_a).clamp(0.0, 255.0) as u8;
+                        let g = (acc[1] * inv_a).clamp(0.0, 255.0) as u8;
+                        let b = (acc[2] * inv_a).clamp(0.0, 255.0) as u8;
+                        data[idx] = b;
+                        data[idx + 1] = g;
+                        data[idx + 2] = r;
+                        data[idx + 3] = (a * 255.0).round() as u8;
+                    }
+                }
+            }
+
+            let buf = image::RgbaImage::from_raw(SIZE, SIZE, data).expect("settings icon buffer size");
+            Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
+        })
+        .clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

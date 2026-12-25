@@ -294,6 +294,7 @@ fn sync_work_area(cx: &App) {
     let others = super::taskbar_hide::other_bands();
     let docked = crate::dock::secondary_dock_monitors(cx);
     let edge = crate::dock::dock_edge(cx);
+    let menubar_on = cx.try_global::<Settings>().is_some_and(|s| s.macos_menubar_enabled);
     let spawned = std::thread::Builder::new().name("rf-workarea-sync".into()).spawn(move || {
         let mut g = WORK.lock().unwrap_or_else(|p| p.into_inner());
         // (the monitors are looked at with the lock held: a thread that looked before waiting for the one ahead of it had the work
@@ -340,7 +341,13 @@ fn sync_work_area(cx: &App) {
                 g.push((w.name.clone(), WorkAreaKeeper::new()));
             }
             let Some((_, k)) = g.iter_mut().find(|(n, _)| *n == w.name) else { continue };
-            match k.apply_on(&SystemShell, &mut SystemSetter, Some(w.band), w.monitor, w.work, edge) {
+            let top_band = if menubar_on {
+                let scale = displays.iter().find(|d| d.name == w.name).map_or(1.0, |d| d.info.scale());
+                (rf_win::menubar::BAR_HEIGHT_LOGICAL * scale).round() as i32
+            } else {
+                0
+            };
+            match k.apply_on_with_top(&SystemShell, &mut SystemSetter, Some(w.band), w.monitor, w.work, edge, top_band) {
                 Done::Nothing => {}
                 done => log::info!("work area of {}: {done:?}", w.name),
             }

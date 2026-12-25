@@ -3214,6 +3214,7 @@ impl FolderView {
             let rename_input = self.renaming.as_ref().filter(|(i, _)| *i == ei).map(|(_, inp)| inp.clone());
             let name_el: AnyElement = match rename_input {
                 Some(inp) => row_rename_frame(p.card_bg, p.accent)
+                    .text_color(p.text)
                     .flex_1()
                     .min_w_0()
                     .h(RENAME_SLOT)
@@ -3265,7 +3266,17 @@ impl FolderView {
                     .text_size(list_text)
                     .relative()
                     .when(hand_cursor(cx.global::<crate::settings::Settings>().single_click, is_dir), |d| d.cursor_pointer())
-                    .when(selected, |d| d.bg(theme::selected_item(&p, cx)).child(theme::selection_pill(&p)))
+                    .map(|d| {
+                        let macos_col = cx.global::<crate::settings::Settings>().macos_menubar_enabled
+                            && !cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+                        if selected && macos_col {
+                            d.bg(p.accent).text_color(p.accent_text)
+                        } else if selected {
+                            d.bg(theme::selected_item(&p, cx)).child(theme::selection_pill(&p))
+                        } else {
+                            d
+                        }
+                    })
                     // Settings → "Alternating row colors", as in Details
                     .when(!selected && alternating && vi % 2 == 1, |d| d.bg(p.stripe()))
                     // the "Recent changes heatmap" (Sort and group menu), as in Details
@@ -3279,7 +3290,17 @@ impl FolderView {
                     ), self.part_frac(ei))).when_some(self.path_of(ei).and_then(|p| crate::tags::first_color(&p, cx)), |d, c| d.child(crate::tags::corner_dot(c, p.card_bg))))
                     .child(name_el)
                     .children(compare_marks.as_ref().and_then(|m| self.compare_mark_of(m, ei)).map(|m| compare::badge(m, vi)))
-                    .when(is_dir, |d| d.child(Icon::new(L::ChevronRight).size(icon::XS).text_color(p.text_tertiary)))
+                    .when(is_dir, |d| {
+                        let chev_c = if selected
+                            && cx.global::<crate::settings::Settings>().macos_menubar_enabled
+                            && !cx.global::<crate::settings::Settings>().windows_file_explorer_theme
+                        {
+                            p.accent_text.opacity(0.9)
+                        } else {
+                            p.text_tertiary
+                        };
+                        d.child(Icon::new(L::ChevronRight).size(icon::XS).text_color(chev_c))
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_row_mouse_down(vi, ev, window, cx)),
@@ -7388,6 +7409,7 @@ impl FolderView {
             // (and any row below) without shifting neighbouring tiles.
             Some(RenameInput::Multi(inp)) => {
                 let box_el = rename_frame(p.card_bg, p.accent)
+                    .text_color(p.text)
                     .absolute()
                     .top(px(-2.))
                     .left_0()
@@ -7446,6 +7468,7 @@ impl FolderView {
             }
             // the text stays where the label was: centered, the label's size
             Some(RenameInput::Single(inp)) => rename_frame(p.card_bg, p.accent)
+                .text_color(p.text)
                 .w_full()
                 .h(RENAME_SLOT)
                 // the label's line is shorter than the box: center the box on it
@@ -7483,20 +7506,28 @@ impl FolderView {
                     div().w_full().whitespace_nowrap().overflow_hidden().text_ellipsis().child(crate::rtl::display_text(&line))
                 }))
                 .into_any_element(),
-            None => div()
-                .w_full()
-                .text_size(list_text)
-                .line_height(px(self.name_line))
-                .text_center()
-                .line_clamp(2 + extra_name_lines())
-                // a name longer than two lines ends in "…": without this the second line holds everything that is left and is
-                // cut at both ends by the tile ("ding Page HTML Tem"), which reads as a broken name
-                .text_ellipsis()
-                .when_some(name_color, |d, c| d.text_color(c))
-                .when(dim, |d| d.opacity(0.6))
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true))
-                .child(crate::rtl::display_text(&self.row_label(e, ext_display, renamed.as_ref())))
-                .into_any_element(),
+            None => {
+                let macos_pill = selected
+                    && !renaming_here
+                    && style == GridStyle::Tiles
+                    && cx.global::<crate::settings::Settings>().macos_menubar_enabled
+                    && !cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+                div()
+                    .when(!macos_pill, |d| d.w_full())
+                    .when(macos_pill, |d| d.max_w_full().px(px(6.)).py(px(1.)).rounded(px(4.)).bg(p.accent).text_color(p.accent_text))
+                    .text_size(list_text)
+                    .line_height(px(self.name_line))
+                    .text_center()
+                    .line_clamp(2 + extra_name_lines())
+                    // a name longer than two lines ends in "…": without this the second line holds everything that is left and is
+                    // cut at both ends by the tile ("ding Page HTML Tem"), which reads as a broken name
+                    .text_ellipsis()
+                    .when(!macos_pill, |d| d.when_some(name_color, |d, c| d.text_color(c)))
+                    .when(dim, |d| d.opacity(0.6))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true))
+                    .child(crate::rtl::display_text(&self.row_label(e, ext_display, renamed.as_ref())))
+                    .into_any_element()
+            }
         };
         let facts = (style == GridStyle::Cards).then(|| {
             let mut f = vec![icons::type_label(e).to_string()];
@@ -7545,6 +7576,7 @@ impl FolderView {
                 // the box grows both ways, by its border and padding, so the text keeps the name's place and the name's width
                 // (grown only to the left, it was 5 px too narrow and the box scrolled a name that still fitted: issue 1778)
                 row_rename_frame(p.card_bg, p.accent)
+                    .text_color(p.text)
                     .flex_1()
                     .h(RENAME_SLOT)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -7572,13 +7604,32 @@ impl FolderView {
                 v_flex().px_1().py(px(2.)).items_center().child(div().size(visual_px).relative().flex().items_center().justify_center().child(visual).when_some(tag_dot, |d, c| d.child(crate::tags::corner_dot(c, p.card_bg)))).child(beside_name(label, mark)).children(size_line)
             }
             // (Photos has no tile of this kind: its pictures are `photo_cell`s, what is not a picture is drawn as Tiles)
-            GridStyle::Tiles | GridStyle::Photos => v_flex()
-                .p_1()
-                .gap_1()
-                .items_center()
-                .child(div().size(visual_px + px(4.)).relative().flex().items_center().justify_center().child(visual).when_some(tag_dot, |d, c| d.child(crate::tags::corner_dot(c, p.card_bg))))
-                .child(beside_name(label, mark))
-                .children(size_line),
+            GridStyle::Tiles | GridStyle::Photos => {
+                let macos_icon_plate = selected
+                    && !renaming_here
+                    && style == GridStyle::Tiles
+                    && cx.global::<crate::settings::Settings>().macos_menubar_enabled
+                    && !cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+                let plate_bg: Hsla = if p.dark { rgba(0xFFFFFF1C).into() } else { rgba(0x0000000E).into() };
+                v_flex()
+                    .p_1()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        div()
+                            .size(visual_px + px(8.))
+                            .rounded(px(8.))
+                            .when(macos_icon_plate, |d| d.bg(plate_bg))
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(visual)
+                            .when_some(tag_dot, |d, c| d.child(crate::tags::corner_dot(c, p.card_bg))),
+                    )
+                    .child(beside_name(label, mark))
+                    .children(size_line)
+            }
             GridStyle::Cards => h_flex()
                 .px_2()
                 .gap_3()
@@ -7674,6 +7725,7 @@ impl FolderView {
             .when_some(rename_input, |d, inp| {
                 d.child(
                     rename_frame(p.card_bg, p.accent)
+                        .text_color(p.text)
                         .absolute()
                         .left_0()
                         .right_0()
@@ -7719,11 +7771,20 @@ impl FolderView {
             .when_some(corner_check, |d, c| d.relative().child(div().absolute().top(px(5.)).left(px(5.)).child(c)))
             .when_some(compare_mark, |d, m| d.relative().child(div().absolute().top(px(5.)).right(px(5.)).child(m)))
             .rounded(theme::RADIUS)
-            // tiles: quiet fill + a thin accent outline (a pill would read as a crop)
-            // (while it is renamed the text box's frame is the only one: two frames, one inside the other, discussion 610)
-            .when(selected && !renaming_here, |d| d.bg(theme::selected_item(&p, cx)).border_1().border_color(p.selection_border))
-            .when(selected && renaming_here, |d| d.bg(theme::selected_item(&p, cx)).border_1().border_color(transparent_black()))
-            .when(!selected, |d| d.border_1().border_color(transparent_black()))
+            // tiles: in macOS Finder mode the icon plate + Apple Blue filename pill mark selection cleanly without an outer box;
+            // in classic/Windows mode use the quiet fill + thin accent outline.
+            .map(|d| {
+                let macos_tile = g.style == GridStyle::Tiles
+                    && cx.global::<crate::settings::Settings>().macos_menubar_enabled
+                    && !cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+                if macos_tile {
+                    d.border_1().border_color(transparent_black())
+                } else {
+                    d.when(selected && !renaming_here, |d| d.bg(theme::selected_item(&p, cx)).border_1().border_color(p.selection_border))
+                        .when(selected && renaming_here, |d| d.bg(theme::selected_item(&p, cx)).border_1().border_color(transparent_black()))
+                        .when(!selected, |d| d.border_1().border_color(transparent_black()))
+                }
+            })
             // the keyboard cursor during a Ctrl+arrow walk: an inner accent ring, and a stronger accent wash on a selected item (see
             // `focus_ring`); laid inside the tile, so nothing in it moves
             .when(is_cursor && self.focus_walk && !renaming_here, |d| {
@@ -11178,6 +11239,7 @@ impl FolderView {
             let name_el: AnyElement = match rename_input {
                 // the box grows to the left (border + padding) so the text keeps its place
                 Some(inp) => row_rename_frame(p.card_bg, p.accent)
+                    .text_color(p.text)
                     .flex_1()
                     // (as tall as the row at the tightest size)
                     .h(row_h.min(RENAME_SLOT))
@@ -11255,7 +11317,17 @@ impl FolderView {
                 .text_size(list_text)
                 .relative()
                 .when(!names_only && hand, |d| d.cursor_pointer())
-                .when(selected, |d| d.bg(theme::selected_item(&p, cx)).child(theme::selection_pill_joined(&p, sel_above, sel_below)))
+                .map(|d| {
+                    let macos_row = cx.global::<crate::settings::Settings>().macos_menubar_enabled
+                        && !cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+                    if selected && macos_row {
+                        d.bg(p.accent).text_color(p.accent_text)
+                    } else if selected {
+                        d.bg(theme::selected_item(&p, cx)).child(theme::selection_pill_joined(&p, sel_above, sel_below))
+                    } else {
+                        d
+                    }
+                })
                 // Settings → "Alternating row colors": by the visible index, which counts the rows as they are drawn (folded groups'
                 // rows are not in it), so the shading does not move when the list scrolls
                 // (any hovered row takes the stripe's hover: the plain hover was the stripe's own shade, a hovered plain row looked
@@ -11394,13 +11466,17 @@ impl FolderView {
                         let cell = h_flex().w(px(cw[AGE_COL])).flex_shrink_0().px_2().items_center().justify_center().overflow_hidden().children(badge);
                         (ColKey::ModifiedAge, cell.into_any_element())
                     }));
+                    let macos_sel_row = selected
+                        && cx.global::<crate::settings::Settings>().macos_menubar_enabled
+                        && !cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+                    let row_secondary = if macos_sel_row { p.accent_text.opacity(0.86) } else { p.text_secondary };
                     cells.extend(show_date.then(|| (ColKey::Modified, {
                     div()
                         .w(px(cw[0]))
                         .flex_shrink_0()
                         .px_2()
                         .flex()
-                        .text_color(p.text_secondary)
+                        .text_color(row_secondary)
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
@@ -11413,7 +11489,7 @@ impl FolderView {
                         .flex_shrink_0()
                         .px_2()
                         .flex()
-                        .text_color(p.text_secondary)
+                        .text_color(row_secondary)
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
@@ -11426,7 +11502,7 @@ impl FolderView {
                         .flex_shrink_0()
                         .px_2()
                         .flex()
-                        .text_color(p.text_secondary)
+                        .text_color(row_secondary)
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
@@ -11444,9 +11520,9 @@ impl FolderView {
                             div()
                                 .id(("calc-size", vi))
                                 .text_xs()
-                                .text_color(p.text_tertiary)
+                                .text_color(if macos_sel_row { p.accent_text.opacity(0.86) } else { p.text_tertiary })
                                 .cursor_pointer()
-                                .hover(|s| s.text_color(p.accent).underline())
+                                .hover(|s| s.text_color(if macos_sel_row { p.accent_text } else { p.accent }).underline())
                                 .overflow_hidden()
                                 .text_ellipsis()
                                 .child(t!("Boyutu hesapla"))
@@ -11460,7 +11536,7 @@ impl FolderView {
                         ),
                         None => {
                             let text = if !e.is_dir() { format::size(e.size) } else { dir_size.clone().unwrap_or_default() };
-                            cell.text_color(p.text_secondary).text_ellipsis().child(Self::held_text(text, cx))
+                            cell.text_color(row_secondary).text_ellipsis().child(Self::held_text(text, cx))
                         }
                     };
                     cells.push((ColKey::Size, cell.into_any_element()));

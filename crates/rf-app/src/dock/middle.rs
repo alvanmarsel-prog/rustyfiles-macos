@@ -247,6 +247,8 @@ pub struct MiddleIsland {
     /// With the pinned apps that are not running in the left island (`Settings::dock_pins_left`): those apps, with their icon's key and
     /// sources. This dock's middle island holds them and loads their pictures; its left island draws them (`left.rs`).
     left_pins: Vec<(rf_win::dock::DockApp, String, Vec<IconSource>)>,
+    /// Standalone macOS `Ajustes del Sistema` window handle when currently open (separated from Finder's windows).
+    settings_hwnd: Option<isize>,
 }
 
 impl MiddleIsland {
@@ -340,6 +342,7 @@ impl MiddleIsland {
             icon_seen: std::collections::HashMap::new(),
             badges: Vec::new(),
             left_pins: Vec::new(),
+            settings_hwnd: None,
         };
         // (the app menu tells it when the dock's own pin list changed)
         super::own_pins::register(cx.entity().downgrade(), cx);
@@ -467,6 +470,85 @@ impl MiddleIsland {
         if let Some(s) = cx.try_global::<Settings>() {
             let hidden = hidden_places(s, self.mon.is_home());
             items = model::shape(items, hidden, &s.dock_ignored_apps, s.dock_running_divider, s.dock_show_task_manager);
+            if s.macos_menubar_enabled {
+                // Separate standalone `Ajustes del Sistema` windows from Finder's file-explorer windows
+                // so Finder and System Settings behave as two completely independent apps in the Dock!
+                let settings_hwnds: Vec<isize> = self
+                    .last_groups
+                    .iter()
+                    .flat_map(|(_, ts)| ts.iter())
+                    .filter(|t| t.title.trim().eq_ignore_ascii_case("Ajustes del Sistema"))
+                    .map(|t| t.hwnd)
+                    .collect();
+                self.settings_hwnd = settings_hwnds.first().copied();
+
+                // macOS Dock rule #1: Finder (rustyfiles) is ALWAYS anchored permanently at position 0.
+                let is_rf = |i: &DockItem| {
+                    matches!(i, DockItem::App(a) if a.key.to_lowercase().contains("rustyfiles") || a.name.eq_ignore_ascii_case("Finder"))
+                };
+                if let Some(pos) = items.iter().position(is_rf) {
+                    let mut finder = items.remove(pos);
+                    if let DockItem::App(ref mut app) = finder {
+                        app.pinned = true;
+                        app.name = "Finder".into();
+                        if !settings_hwnds.is_empty() {
+                            app.windows.retain(|h| !settings_hwnds.contains(h));
+                            app.active = app.windows.contains(&foreground);
+                        }
+                    }
+                    items.insert(0, finder);
+                } else if let Ok(exe) = std::env::current_exe() {
+                    let key = exe.to_string_lossy().to_lowercase();
+                    items.insert(
+                        0,
+                        DockItem::App(rf_win::dock::DockApp {
+                            key,
+                            name: "Finder".into(),
+                            pinned: true,
+                            launch: Some(rf_win::dock::Launch::Exe { path: exe.clone(), args: String::new() }),
+                            icon: IconSource::File(exe),
+                            windows: Vec::new(),
+                            active: false,
+                        }),
+                    );
+                }
+                // Remove any duplicate RustyFiles entry that could appear from separate taskbar/running keys
+                let mut seen_finder = false;
+                items.retain(|i| {
+                    if is_rf(i) {
+                        if seen_finder {
+                            return false;
+                        }
+                        seen_finder = true;
+                    }
+                    true
+                });
+                // macOS Dock rule #2: Launchpad / Applications ALWAYS sits right next to Finder at position 1.
+                if let Some(lp_pos) = items.iter().position(|i| matches!(i, DockItem::Place(Place::Launchpad))) {
+                    items.remove(lp_pos);
+                }
+                items.insert(1.min(items.len()), DockItem::Place(Place::Launchpad));
+                // macOS Dock rule #3: System Settings (Ajustes del Sistema) is permanently anchored
+                // right before the right-side separator (Downloads / Trash), just like macOS 26/27.
+                if let Some(st_pos) = items.iter().position(|i| matches!(i, DockItem::Place(Place::Settings))) {
+                    items.remove(st_pos);
+                }
+                let insert_at = items
+                    .iter()
+                    .rposition(|i| matches!(i, DockItem::Separator))
+                    .or_else(|| {
+                        items.iter().position(|i| {
+                            matches!(i, DockItem::Place(Place::RecycleBin | Place::Downloads | Place::TaskManager))
+                        })
+                    })
+                    .unwrap_or(items.len());
+                items.insert(insert_at, DockItem::Place(Place::Settings));
+                // macOS Dock rule #4: Trash (Recycle Bin) is ALWAYS the very rightmost icon, after Downloads.
+                if let Some(bin_pos) = items.iter().position(|i| matches!(i, DockItem::Place(Place::RecycleBin))) {
+                    let bin = items.remove(bin_pos);
+                    items.push(bin);
+                }
+            }
         }
         // the apps used last that are neither pinned nor running, behind a line of their own (Settings › Dock, off by default)
         if cx.try_global::<Settings>().is_some_and(|s| s.dock_recent_apps) {
@@ -1077,6 +1159,7 @@ impl MiddleIsland {
                 host::force_active(self.mon, cx);
             }
             let spot = match place {
+                Place::Launchpad | Place::Settings => return,
                 Place::RecycleBin => super::island_menu::Spot::RecycleBin,
                 Place::Downloads => super::island_menu::Spot::Downloads,
                 Place::TaskManager => super::island_menu::Spot::TaskManager,
@@ -1256,7 +1339,24 @@ impl MiddleIsland {
         }
     }
 
+    fn icon_screen_rect(&self, ix: usize, cx: &App) -> Option<rf_win::dock::layout::Rect> {
+        let (x, w) = self.rest_items.get(ix).copied()?;
+        let glass = host::visible_glass_rect_on(self.mon, Kind::Middle, cx)?;
+        let edge = host::dock_edge(cx);
+        let glass_a = rf_win::dock::layout::edge_axes(glass, edge);
+        let unit = host::env_on(self.mon, cx).unit();
+        let (left, right) = min_target_span(glass_a.left, x, w, unit);
+        Some(rf_win::dock::layout::edge_axes(
+            rf_win::dock::layout::Rect::new(left, glass_a.top, right, glass_a.bottom),
+            edge,
+        ))
+    }
+
     fn click(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.click_with_shift(ix, false, cx);
+    }
+
+    fn click_with_shift(&mut self, ix: usize, shift: bool, cx: &mut Context<Self>) {
         // (the button that let an icon go is not a click on it)
         if std::mem::take(&mut self.swallow_click) {
             return;
@@ -1264,14 +1364,36 @@ impl MiddleIsland {
         // (a click answers the question a preview asks: it goes)
         hover_preview::clicked(cx);
         match self.items.get(ix).cloned() {
-            Some(DockItem::App(app)) => self.click_app(ix, app, cx),
+            Some(DockItem::App(app)) => self.click_app(ix, app, shift, cx),
+            Some(DockItem::Place(Place::Launchpad)) => super::launchpad::toggle(cx),
+            Some(DockItem::Place(Place::Settings)) => {
+                if let Some(h) = self.settings_hwnd {
+                    let foreground = rf_win::dock::foreground_root();
+                    let action = model::click_action(&[h], foreground, rf_win::window::is_minimized(foreground));
+                    let effect = cx
+                        .try_global::<Settings>()
+                        .map_or(rf_settings::MinimizeEffect::Genie, |s| s.macos_minimize_effect);
+                    let icon_rect = self.icon_screen_rect(ix, cx);
+                    match action {
+                        rf_win::dock::ClickAction::Minimize(hwnd) => {
+                            super::min_anim::minimize_with_effect(hwnd, icon_rect, effect, shift, cx);
+                        }
+                        rf_win::dock::ClickAction::Raise(hwnd) => {
+                            super::min_anim::raise_with_effect(hwnd, icon_rect, effect, shift, cx);
+                        }
+                        rf_win::dock::ClickAction::Start => super::actions::open_place(Place::Settings),
+                    }
+                } else {
+                    super::actions::open_place(Place::Settings);
+                }
+            }
             Some(DockItem::Place(p)) => super::actions::open_place(p),
             _ => {}
         }
     }
 
     /// A click on an app: what it does is `model::click_action`'s, how the icon answers is `feedback::answer`'s.
-    fn click_app(&mut self, ix: usize, app: rf_win::dock::DockApp, cx: &mut Context<Self>) {
+    fn click_app(&mut self, ix: usize, app: rf_win::dock::DockApp, shift: bool, cx: &mut Context<Self>) {
         let foreground = rf_win::dock::foreground_root();
         let action = model::click_action(&app.windows, foreground, rf_win::window::is_minimized(foreground));
         // (an app that is not running and cannot be started: nothing to do, as before)
@@ -1282,6 +1404,9 @@ impl MiddleIsland {
         let (now, animate) = (self.now_ms(), crate::settings::animations());
         let answer = feedback::answer(action, self.feedback.start_clicked_ago(&key, now));
         self.feedback.click(&key, answer, now, animate);
+        let effect = cx
+            .try_global::<Settings>()
+            .map_or(rf_settings::MinimizeEffect::Genie, |s| s.macos_minimize_effect);
         match answer {
             feedback::Answer::Start => {
                 // the start tells how it went from its own thread; a failure shakes the icon
@@ -1306,7 +1431,22 @@ impl MiddleIsland {
                 }
             }
             feedback::Answer::StillStarting => {}
-            feedback::Answer::Raise | feedback::Answer::Minimize => super::actions::click_app(&app, foreground),
+            feedback::Answer::Minimize => {
+                if let rf_win::dock::ClickAction::Minimize(h) = action {
+                    let icon_rect = self.icon_screen_rect(ix, cx);
+                    super::min_anim::minimize_with_effect(h, icon_rect, effect, shift, cx);
+                } else {
+                    super::actions::perform_click_action(action, &app);
+                }
+            }
+            feedback::Answer::Raise => {
+                if let rf_win::dock::ClickAction::Raise(h) = action {
+                    let icon_rect = self.icon_screen_rect(ix, cx);
+                    super::min_anim::raise_with_effect(h, icon_rect, effect, shift, cx);
+                } else {
+                    super::actions::perform_click_action(action, &app);
+                }
+            }
         }
         cx.notify();
     }
@@ -1547,6 +1687,7 @@ fn icon_count(slots: &[Slot]) -> usize {
 fn item_icons(item: &DockItem) -> Option<Vec<IconSource>> {
     match item {
         DockItem::App(a) => Some(a.icon_chain()),
+        DockItem::Place(Place::Launchpad | Place::Settings) => None,
         DockItem::Place(p) => Some(vec![p.icon_source()]),
         DockItem::Separator => None,
     }
@@ -1588,10 +1729,44 @@ fn feel_keys(items: &[DockItem]) -> Vec<String> {
     items.iter().map(|i| if let DockItem::App(a) = i { feedback::key_of(a) } else { String::new() }).collect()
 }
 
+/// Authentic macOS Launchpad rounded-square icon (3x3 colorful mosaic inside a sleek squircle).
+fn launchpad_dock_icon(side: Pixels) -> AnyElement {
+    let s = f32::from(side).max(16.0);
+    let pad = (s * 0.14).max(2.0);
+    let gap = (s * 0.065).max(1.5);
+    let tile = ((s - pad * 2.0 - gap * 2.0) / 3.0).max(2.5);
+    let tile_r = (tile * 0.28).max(1.5);
+    let colors: [[u32; 3]; 3] = [
+        [0xFF5F57, 0xFF9F0A, 0xFFD60A],
+        [0x30D158, 0x0A84FF, 0x5E5CE6],
+        [0xBF5AF2, 0xFF375F, 0x64D2FF],
+    ];
+    let mut grid = rf_ui::v_flex()
+        .size_full()
+        .rounded(px(s * 0.225))
+        .bg(rgb(0xE8E9EE))
+        .border_1()
+        .border_color(rgba(0xFFFFFF99))
+        .p(px(pad))
+        .gap(px(gap))
+        .items_center()
+        .justify_center();
+    for row_colors in colors {
+        let mut row = rf_ui::h_flex().gap(px(gap)).items_center().justify_center();
+        for c in row_colors {
+            row = row.child(div().size(px(tile)).rounded(px(tile_r)).bg(rgb(c)));
+        }
+        grid = grid.child(row);
+    }
+    grid.into_any_element()
+}
+
 /// The name a placeholder takes its letter from.
 fn item_name(item: &DockItem) -> String {
     match item {
         DockItem::App(a) => a.name.clone(),
+        DockItem::Place(Place::Launchpad) => "Launchpad".to_string(),
+        DockItem::Place(Place::Settings) => "Ajustes del Sistema".to_string(),
         DockItem::Place(Place::RecycleBin) => t!("Geri dönüşüm kutusu").to_string(),
         DockItem::Place(Place::Downloads) => t!("İndirilenler").to_string(),
         DockItem::Place(Place::TaskManager) => t!("Görev Yöneticisi").to_string(),
@@ -1896,25 +2071,40 @@ impl Render for MiddleIsland {
                 DockItem::App(_) | DockItem::Place(_) if titles => {
                     let (running, in_front) = match item {
                         DockItem::App(a) => (a.running(), a.active),
+                        DockItem::Place(Place::Settings) => (
+                            self.settings_hwnd.is_some(),
+                            self.settings_hwnd.is_some_and(|h| h == self.last_foreground),
+                        ),
                         _ => (false, false),
                     };
                     let show_title = running && w >= plan::TASK_TITLE_MIN_W;
                     let icon_side = if show_title { plan::TASK_ICON } else { plan::TASK_PIN_ICON };
                     let drawn_px = icon_side * scale;
                     let shown = self.icon_srcs.get(ix).and_then(|k| k.as_ref()).and_then(|(key, _)| self.levels.get(key).map(|l| l.pick(drawn_px).clone()).or_else(|| self.icons.get(key)));
-                    let picture: AnyElement = match shown {
-                        Some(img) => gpui::img(img).size_full().into_any_element(),
-                        None => div()
-                            .size_full()
-                            .rounded(u(icon_side * 0.22))
-                            .bg(pal.placeholder_fill().hsla())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(u(icon_side * 0.48))
-                            .text_color(pal.text().hsla())
-                            .child(plan::initial(&item_name(item)))
-                            .into_any_element(),
+                    let macos_mode = cx.try_global::<Settings>().is_some_and(|s| s.macos_menubar_enabled);
+                    let is_finder = macos_mode
+                        && matches!(item, DockItem::App(a) if a.key.to_lowercase().contains("rustyfiles") || a.name.eq_ignore_ascii_case("Finder"));
+                    let picture: AnyElement = if matches!(item, DockItem::Place(Place::Launchpad)) {
+                        launchpad_dock_icon(u(icon_side))
+                    } else if matches!(item, DockItem::Place(Place::Settings)) {
+                        gpui::img(icons::macos_settings_icon()).size_full().into_any_element()
+                    } else if is_finder {
+                        gpui::img(icons::macos_finder_icon()).size_full().into_any_element()
+                    } else {
+                        match shown {
+                            Some(img) => gpui::img(img).size_full().into_any_element(),
+                            None => div()
+                                .size_full()
+                                .rounded(u(icon_side * 0.22))
+                                .bg(pal.placeholder_fill().hsla())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(u(icon_side * 0.48))
+                                .text_color(pal.text().hsla())
+                                .child(plan::initial(&item_name(item)))
+                                .into_any_element(),
+                        }
                     };
                     let wants = matches!(item, DockItem::App(a) if self.wanting.contains(&a.key));
                     let badge = match item {
@@ -2032,7 +2222,7 @@ impl Render for MiddleIsland {
                             d.child(div().absolute().bottom(u(2.0)).left(u(left)).w(u(dw)).h(u(dh)).rounded_full().bg(color))
                         })
                         .on_mouse_down(MouseButton::Left, cx.listener(move |me, ev: &MouseDownEvent, _, cx| me.item_pressed(ix, ev.position, cx)))
-                        .on_click(cx.listener(move |me, _, _, cx| me.click(ix, cx)))
+                        .on_click(cx.listener(move |me, ev: &ClickEvent, _, cx| me.click_with_shift(ix, ev.modifiers().shift, cx)))
                         .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill))
                         .on_drag_move::<ExternalPaths>(cx.listener(move |me, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
                             me.drag_over_icon(ix, ev.bounds.contains(&ev.event.position), cx)
@@ -2056,24 +2246,39 @@ impl Render for MiddleIsland {
                     let shown = self.icon_srcs.get(ix).and_then(|k| k.as_ref()).and_then(|(key, _)| self.levels.get(key).map(|l| l.pick(drawn_px).clone()).or_else(|| self.icons.get(key)));
                     // (the icon's own shadow layer, under it: only on the dock's own sets, and only while the glass is light)
                     let under = shadow_o.zip(self.icon_srcs.get(ix).and_then(|k| k.as_ref())).and_then(|(o, (key, _))| Some((self.levels.get(key)?.shadow(drawn_px)?, o)));
-                    let picture: AnyElement = match shown {
-                        Some(img) => match under {
-                            Some((s, o)) => div().relative().size_full().child(super::icon_shadow::layer(s, o)).child(gpui::img(img).size_full()).into_any_element(),
-                            None => gpui::img(img).size_full().into_any_element(),
-                        },
-                        None => div()
-                            .size_full()
-                            .rounded(u(w * 0.24))
-                            .bg(pal.placeholder_fill().hsla())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(u(w * 0.45))
-                            .child(plan::initial(&item_name(item)))
-                            .into_any_element(),
+                    let macos_mode = cx.try_global::<Settings>().is_some_and(|s| s.macos_menubar_enabled);
+                    let is_finder = macos_mode
+                        && matches!(item, DockItem::App(a) if a.key.to_lowercase().contains("rustyfiles") || a.name.eq_ignore_ascii_case("Finder"));
+                    let picture: AnyElement = if matches!(item, DockItem::Place(Place::Launchpad)) {
+                        launchpad_dock_icon(u(w))
+                    } else if matches!(item, DockItem::Place(Place::Settings)) {
+                        gpui::img(icons::macos_settings_icon()).size_full().into_any_element()
+                    } else if is_finder {
+                        gpui::img(icons::macos_finder_icon()).size_full().into_any_element()
+                    } else {
+                        match shown {
+                            Some(img) => match under {
+                                Some((s, o)) => div().relative().size_full().child(super::icon_shadow::layer(s, o)).child(gpui::img(img).size_full()).into_any_element(),
+                                None => gpui::img(img).size_full().into_any_element(),
+                            },
+                            None => div()
+                                .size_full()
+                                .rounded(u(w * 0.24))
+                                .bg(pal.placeholder_fill().hsla())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(u(w * 0.45))
+                                .child(plan::initial(&item_name(item)))
+                                .into_any_element(),
+                        }
                     };
                     let (running, in_front) = match item {
                         DockItem::App(a) => (a.running(), a.active),
+                        DockItem::Place(Place::Settings) => (
+                            self.settings_hwnd.is_some(),
+                            self.settings_hwnd.is_some_and(|h| h == self.last_foreground),
+                        ),
                         _ => (false, false),
                     };
                     // The badge and the attention dot are drawn on the picture as it is posed (grown, raised, moved), so they grow and move
@@ -2189,11 +2394,12 @@ impl Render for MiddleIsland {
                         })
                         // the running mark; under an app that is being started it is the starting mark, which pulses until the app has a window
                         .when(running || mark.is_some() || failed, |d| {
-                            let wide = in_front && running;
-                            let (dw, dh) = look::running_dot_size(wide);
+                            let macos_dot = cx.try_global::<Settings>().is_some_and(|s| s.macos_menubar_enabled);
+                            let wide = !macos_dot && in_front && running;
+                            let (dw, dh) = if macos_dot { (4.5, 4.5) } else { look::running_dot_size(wide) };
                             // a start that is on its way pulses; one that failed leaves a red mark that stays a moment
                             let (color, size) = if running {
-                                (pal.running_dot(wide).hsla(), 1.0)
+                                (pal.running_dot(in_front).hsla(), 1.0)
                             } else if let Some(phase) = mark {
                                 let (fade, size) = feedback::mark_look(phase);
                                 let mut c = pal.running_dot(false).hsla();
@@ -2207,7 +2413,7 @@ impl Render for MiddleIsland {
                             d.child(div().absolute().when(!vertical, |d| d.bottom(u(-DOT_DROP - if labels { LABEL_H } else { 0.0 })).left(u((w - dw) / 2.0)).w(u(dw)).h(u(dh))).when(vertical, |d| d.right(u(-DOT_DROP - if labels { LABEL_H } else { 0.0 })).top(u((w - dw) / 2.0)).w(u(dh)).h(u(dw))).rounded_full().bg(color))
                         })
                         .on_mouse_down(MouseButton::Left, cx.listener(move |me, ev: &MouseDownEvent, _, cx| me.item_pressed(ix, ev.position, cx)))
-                        .on_click(cx.listener(move |me, _, _, cx| me.click(ix, cx)))
+                        .on_click(cx.listener(move |me, ev: &ClickEvent, _, cx| me.click_with_shift(ix, ev.modifiers().shift, cx)))
                         // files dragged from anywhere and let go on an app: the app opens them (issue 41); the icon takes the dock's
                         // quiet highlight while they are over it
                         .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill))

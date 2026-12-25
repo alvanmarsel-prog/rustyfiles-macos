@@ -971,6 +971,32 @@ impl FolderView {
                 });
             }));
         }
+        let macos_menu = cx.global::<crate::settings::Settings>().macos_menubar_enabled && !explorer_theme;
+        if macos_menu {
+            v.push(Item::Separator);
+            if items.len() == 1 || !in_archive {
+                v.push(
+                    Item::action(t!("Yeniden adlandır"), icon(L::TextCursorInput), act(me, |v, w, cx| v.rename_selection(w, cx)))
+                        .hint(crate::keymap_editor::menu_keys("F2", cx)),
+                );
+            }
+            if !in_archive {
+                v.push(
+                    Item::action(t!("Çoğalt"), icon(L::CopyPlus), act(me, |v, _, cx| v.duplicate_selected(cx)))
+                        .hint(crate::keymap_editor::menu_keys("Ctrl+Alt+D", cx)),
+                );
+            }
+            v.push(
+                Item::action(t!("Sil"), icon(L::Trash), act(me, |v, w, cx| v.delete_selected(false, w, cx)))
+                    .hint(crate::keymap_editor::menu_keys("Del", cx)),
+            );
+            if mp.properties {
+                v.push(
+                    Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.properties(cx)))
+                        .hint(crate::keymap_editor::menu_keys("Alt+Enter", cx)),
+                );
+            }
+        }
         v.push(Item::Separator);
         v.push(Item::Sub { hint: (!full).then(|| "Shift".into()),
             mnemonic: None,
@@ -1428,7 +1454,24 @@ impl FolderView {
                 // Explorer's "See more" has only what its bar has no room for. (The bar hidden: all of them.)
                 let st = cx.global::<crate::settings::Settings>();
                 let left_out = |key: &str| more_left_out(st, key);
-                let keyed: Vec<(&str, Item)> = vec![
+                let macos_more = st.macos_menubar_enabled && !st.windows_file_explorer_theme;
+                let paste_ok = crate::ops::cloud_clipboard() || rf_win::clipboard::can_paste();
+                let mut keyed: Vec<(&str, Item)> = Vec::new();
+                if macos_more {
+                    keyed.extend([
+                        ("", Item::action(t!("Yeni klasör"), icon(L::FolderPlus), act(&me, |v, w, cx| v.create_new(true, w, cx))).hint(crate::keymap_editor::menu_keys("Ctrl+Shift+N", cx))),
+                        ("", Item::action(t!("Yeni metin belgesi"), icon(L::FilePlus), act(&me, |v, w, cx| v.create_new(false, w, cx)))),
+                        ("", Item::Separator),
+                        ("", Item::action(t!("Yeniden adlandır"), icon(L::TextCursorInput), act(&me, |v, w, cx| v.rename_selection(w, cx))).hint(crate::keymap_editor::menu_keys("F2", cx)).enabled(!none)),
+                        ("", Item::action(t!("Kes"), icon(L::Scissors), act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Move, w, cx))).hint(crate::keymap_editor::menu_keys("Ctrl+X", cx)).enabled(!none)),
+                        ("", Item::action(t!("Kopyala"), icon(L::Copy), act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))).hint(crate::keymap_editor::menu_keys("Ctrl+C", cx)).enabled(!none)),
+                        ("", Item::action(t!("Yapıştır"), icon(L::ClipboardPaste), act(&me, |v, w, cx| v.paste(w, cx))).hint(crate::keymap_editor::menu_keys("Ctrl+V", cx)).enabled(paste_ok)),
+                        ("", Item::action(t!("Çoğalt"), icon(L::CopyPlus), act(&me, |v, _, cx| v.duplicate_selected(cx))).hint(crate::keymap_editor::menu_keys("Ctrl+Alt+D", cx)).enabled(!none)),
+                        ("", Item::action(t!("Sil"), icon(L::Trash), act(&me, |v, w, cx| v.delete_selected(false, w, cx))).hint(crate::keymap_editor::menu_keys("Del", cx)).enabled(!none)),
+                        ("", Item::Separator),
+                    ]);
+                }
+                keyed.extend(vec![
                     ("undo", Item::action(
                         undo_text(undo),
                         icon(L::Undo2),
@@ -1482,7 +1525,7 @@ impl FolderView {
                     .hint(crate::keymap_editor::menu_keys("Ctrl+,", cx))),
                     // (closing the window leaves rustyfiles running with background mode or the Dock: issue 410)
                     (MORE_EXIT, Item::action(t!("Çıkış"), icon(L::LogOut), |_, cx| cx.defer(crate::background::quit_all))),
-                ];
+                ]);
                 crate::fluent_menu::without_stray_separators(keyed.into_iter().filter(|(k, _)| k.is_empty() || !left_out(k)).map(|(_, it)| it).collect())
             }
             BarMenu::Sort => {

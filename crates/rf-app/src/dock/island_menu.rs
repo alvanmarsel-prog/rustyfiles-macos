@@ -733,6 +733,7 @@ impl MenuView {
             }
             Row::HidePlace(p) => {
                 crate::settings::update(cx, move |st| match p {
+                    rf_win::dock::Place::Launchpad | rf_win::dock::Place::Settings => {}
                     rf_win::dock::Place::RecycleBin => st.dock_hide_recycle_bin = true,
                     rf_win::dock::Place::Downloads => st.dock_hide_downloads = true,
                     rf_win::dock::Place::TaskManager => st.dock_show_task_manager = false,

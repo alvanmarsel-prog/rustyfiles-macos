@@ -277,7 +277,48 @@ pub struct CcView {
     icons: RefCell<IconCache>,
     /// The height last given to the window (logical px).
     reported: f32,
+    /// When opened from an individual Top Menu Bar icon (Wi-Fi, Bluetooth, Sound, Battery),
+    /// renders ONLY that focused macOS popover instead of the full Control Center.
+    solo: Option<SoloView>,
     _subs: Vec<Subscription2>,
+}
+
+/// Focused standalone popover modes for individual macOS Top Menu Bar status icons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoloView {
+    Wifi,
+    Bluetooth,
+    Sound,
+    Battery,
+}
+
+#[derive(Default)]
+struct SoloAsk(Option<(Option<SoloView>, Instant)>);
+
+impl gpui::Global for SoloAsk {}
+
+#[derive(Default)]
+struct ActiveSolo(Option<SoloView>);
+
+impl gpui::Global for ActiveSolo {}
+
+/// Requests a specific focused macOS Menu Bar popover (`Some(SoloView::...)`) or the full
+/// Control Center (`None`).
+pub fn ask_solo(solo: Option<SoloView>, cx: &mut App) {
+    cx.set_global(SoloAsk(Some((solo, Instant::now()))));
+}
+
+/// Returns the solo mode currently shown by `CcView` (or `None` for the full Control Center).
+pub fn current_solo(cx: &App) -> Option<SoloView> {
+    cx.try_global::<ActiveSolo>().and_then(|s| s.0)
+}
+
+fn solo_width(solo: Option<SoloView>) -> f32 {
+    match solo {
+        Some(SoloView::Wifi | SoloView::Bluetooth | SoloView::Sound) => 312.0,
+        Some(SoloView::Battery) => 286.0,
+        None => cc_model::WIDTH,
+    }
 }
 
 /// GPUI's observer handle (named apart from `rf_win::sysstatus::Subscription`).
@@ -317,6 +358,14 @@ impl CcView {
         subs.push(cx.observe_global::<DetailAsk>(|this, cx| {
             if this.shown && !this.closing && this.take_detail_ask(cx) {
                 this.refit(cx);
+                cx.notify();
+            }
+        }));
+        // switching directly between Menu Bar popovers (Wi-Fi / Bluetooth / Sound / Battery / Full Control Center)
+        subs.push(cx.observe_global::<SoloAsk>(|this, cx| {
+            if this.shown && !this.closing && this.take_solo_ask(cx) {
+                this.reported = this.height(cx);
+                super::panel::place_again(PanelId::CONTROL_CENTRE, cx);
                 cx.notify();
             }
         }));
@@ -370,8 +419,45 @@ impl CcView {
             mixer_drag: None,
             icons: RefCell::new(IconCache::default()),
             reported: 0.0,
+            solo: None,
             _subs: subs,
         }
+    }
+
+    fn take_solo_ask(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(next) = cx
+            .try_global::<SoloAsk>()
+            .and_then(|a| a.0)
+            .filter(|(_, at)| at.elapsed() < DETAIL_ASK_LIFE)
+            .map(|(s, _)| s)
+        else {
+            return false;
+        };
+        cx.set_global(SoloAsk(None));
+        self.solo = next;
+        cx.set_global(ActiveSolo(next));
+        if next.is_some() {
+            self.detail = None;
+            self.unfold = Unfold::folded();
+            self._unfold = None;
+        }
+        true
+    }
+
+    fn effective_solo(&self, cx: &App) -> Option<SoloView> {
+        if let Some(pending) = cx
+            .try_global::<SoloAsk>()
+            .and_then(|a| a.0)
+            .filter(|(_, at)| at.elapsed() < DETAIL_ASK_LIFE)
+            .map(|(s, _)| s)
+        {
+            return pending;
+        }
+        self.solo
+    }
+
+    pub fn width(&self, cx: &App) -> f32 {
+        solo_width(self.effective_solo(cx))
     }
 
     /// Takes the wish for a detail, when there is a fresh one: the detail is open. True when it was taken.
@@ -548,7 +634,45 @@ impl CcView {
 
     /// Give the host one destination, even when a snapshot arrives halfway through the motion.
     pub fn height(&self, cx: &App) -> f32 {
+        if let Some(solo) = self.effective_solo(cx) {
+            return self.solo_height(solo, cx);
+        }
         self.unfold.host_height(&self.shown_now(cx), super::grow_host::active_for(PanelId::CONTROL_CENTRE, cx), self.now_ms())
+    }
+
+    fn solo_height(&self, solo: SoloView, cx: &App) -> f32 {
+        let pad = 2.0 * cc_model::PAD;
+        let row_h = cc_model::DETAIL_ROW_H;
+        match solo {
+            SoloView::Wifi => {
+                let w = self.wifi_now();
+                let count = w
+                    .as_ref()
+                    .map(|snap| {
+                        let base = if snap.power == RadioPower::On {
+                            snap.networks.len().max(1) + 1 // networks + rescan
+                        } else {
+                            1
+                        };
+                        base + 2 * usize::from(self.wifi_asking.is_some())
+                    })
+                    .unwrap_or(2);
+                (pad + 44.0 + count as f32 * row_h + row_h + 14.0).clamp(180.0, 390.0)
+            }
+            SoloView::Bluetooth => {
+                let b = self.bt_now();
+                let count = b
+                    .as_ref()
+                    .map(|snap| if snap.power == RadioPower::On { snap.devices.len().max(1) } else { 1 })
+                    .unwrap_or(1);
+                (pad + 44.0 + count as f32 * row_h + row_h + 14.0).clamp(155.0, 350.0)
+            }
+            SoloView::Sound => {
+                let outs = sysstate::audio(cx).map_or(1, |a| a.devices.len().max(1));
+                (pad + 86.0 + cc_model::GAP + 32.0 + outs as f32 * row_h + row_h + 14.0).clamp(220.0, 370.0)
+            }
+            SoloView::Battery => 236.0,
+        }
     }
 
     /// Tells the panel when what is shown wants another height.
@@ -574,6 +698,9 @@ impl CcView {
         self.detail = None;
         self.unfold = Unfold::folded();
         self._unfold = None;
+        self.solo = None;
+        cx.set_global(ActiveSolo(None));
+        self.take_solo_ask(cx);
         self.wifi_ask = None;
         self.bt_ask = None;
         self.read_wired(cx);
@@ -590,6 +717,21 @@ impl CcView {
         self.mic_mute_ask = None;
         self.reported = self.height(cx);
         self.start_live(cx);
+        cx.notify();
+    }
+
+    /// Synchronously switches the open popover between Wi-Fi, Bluetooth, Sound, Battery, and full Control Center
+    /// in a single click (called directly by `panel::toggle_menubar_popover` before repositioning).
+    pub fn apply_solo(&mut self, solo: Option<SoloView>, cx: &mut Context<Self>) {
+        self.solo = solo;
+        self.detail = None;
+        self.unfold = Unfold::folded();
+        self._unfold = None;
+        self.wifi_asking = None;
+        self.wifi_bad = false;
+        cx.set_global(ActiveSolo(solo));
+        cx.set_global(SoloAsk(None));
+        self.reported = self.height(cx);
         cx.notify();
     }
 
@@ -648,6 +790,8 @@ impl CcView {
     pub fn on_hidden(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.shown = false;
         self.anim = None;
+        self.solo = None;
+        cx.set_global(ActiveSolo(None));
         self.popup = None;
         self._watch = None;
         self.live = None;
@@ -2376,8 +2520,205 @@ impl CcView {
                     .on_click(cx.listener(|this, _, _, cx| this.open_edit(cx))),
             )
             .child(self.round_button("cc-snip", L::Scissors, size, false, look, (Some(&snip_focus), Some(t!("Ekran alıntısı")))).on_click(cx.listener(|this, _, _, cx| this.start_snip(cx))))
-            .child(self.round_button("cc-gear", L::Settings, size, false, look, (Some(&focus), Some(t!("Ayarlar")))).on_click(cx.listener(|this, _, _, cx| this.open_settings("ms-settings:", cx))));
+            .child(self.round_button("cc-gear", L::Settings, size, false, look, (Some(&focus), Some(t!("Ayarlar")))).on_click(cx.listener(|this, _, _, cx| {
+                if cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.macos_menubar_enabled) {
+                    this.open_macos_settings_page("overview", cx);
+                } else {
+                    this.open_settings("ms-settings:", cx);
+                }
+            })));
         h_flex().h(px(cc_model::BOTTOM_H)).flex_shrink_0().items_center().justify_between().child(left).child(right).into_any_element()
+    }
+
+    fn open_macos_settings_page(&mut self, section: &'static str, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        super::actions::open_macos_settings(section);
+        cx.defer(|cx| super::panel::close(CloseCause::ClickOutside, cx));
+    }
+
+    fn solo_settings_footer(&self, id: &'static str, label: &'static str, section: &'static str, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+        let hover = look.pal.hover_fill().hsla();
+        let pressed = look.pal.pressed_fill().hsla();
+        h_flex()
+            .id(id)
+            .w_full()
+            .h(px(30.))
+            .px(px(8.))
+            .rounded(px(8.))
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(look.pal.text().hsla())
+            .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(pressed))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_macos_settings_page(section, cx)))
+            .child(label)
+            .child(Icon::new(L::ChevronRight).size(px(13.)).text_color(look.pal.text_secondary().hsla()))
+            .into_any_element()
+    }
+
+    fn render_solo(&self, solo: SoloView, panel_width: f32, look: &Look, words: Words, cx: &mut Context<Self>) -> AnyElement {
+        let div_c = look.pal.hover_fill().hsla();
+        match solo {
+            SoloView::Wifi => {
+                let (head, mut rows) = self.detail_wifi(look, cx);
+                if !rows.is_empty() {
+                    rows.pop();
+                }
+                v_flex()
+                    .size_full()
+                    .gap(px(4.))
+                    .child(head)
+                    .child(div().h(px(1.)).bg(div_c))
+                    .child(v_flex().id("solo-wifi-list").flex_1().min_h_0().overflow_y_scroll().children(rows))
+                    .child(div().h(px(1.)).bg(div_c))
+                    .child(self.solo_settings_footer("solo-wifi-cfg", "Ajustes de Wi-Fi…", "wifi", look, cx))
+                    .into_any_element()
+            }
+            SoloView::Bluetooth => {
+                let (head, mut rows) = self.detail_bluetooth(look, words, cx);
+                if !rows.is_empty() {
+                    rows.pop();
+                }
+                v_flex()
+                    .size_full()
+                    .gap(px(4.))
+                    .child(head)
+                    .child(div().h(px(1.)).bg(div_c))
+                    .child(v_flex().id("solo-bt-list").flex_1().min_h_0().overflow_y_scroll().children(rows))
+                    .child(div().h(px(1.)).bg(div_c))
+                    .child(self.solo_settings_footer("solo-bt-cfg", "Ajustes de Bluetooth…", "bluetooth", look, cx))
+                    .into_any_element()
+            }
+            SoloView::Sound => {
+                let sound_card = self.render_sound(panel_width, look, words, cx);
+                let (_head, mut rows) = self.detail_outputs(look, cx);
+                if !rows.is_empty() {
+                    rows.pop();
+                }
+                v_flex()
+                    .size_full()
+                    .gap(px(6.))
+                    .children(sound_card)
+                    .child(
+                        div()
+                            .px(px(6.))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(look.pal.text_secondary().hsla())
+                            .child("SALIDA DE AUDIO"),
+                    )
+                    .child(v_flex().id("solo-sound-list").flex_1().min_h_0().overflow_y_scroll().children(rows))
+                    .child(div().h(px(1.)).bg(div_c))
+                    .child(self.solo_settings_footer("solo-sound-cfg", "Ajustes de Sonido…", "sound", look, cx))
+                    .into_any_element()
+            }
+            SoloView::Battery => {
+                let bat = self.battery.or_else(|| cx.try_global::<SysState>().map(|s| s.battery)).unwrap_or_default();
+                let pct_txt: SharedString = bat.percent.map(|p| format!("{p}%")).unwrap_or_else(|| "AC".into()).into();
+                let state_txt = if !bat.present {
+                    "Conectado a corriente alterna"
+                } else if bat.charging {
+                    "Fuente de alimentación: Adaptador · Cargando"
+                } else {
+                    "Fuente de alimentación: Batería"
+                };
+                let pm = self.power.unwrap_or(PowerMode::Balanced);
+                let awake = toggles::is_awake();
+                let seg = |id: &'static str, label: &'static str, mode: PowerMode| {
+                    let active = pm == mode;
+                    let hover = look.pal.hover_fill().hsla();
+                    div()
+                        .id(id)
+                        .flex_1()
+                        .h(px(26.))
+                        .rounded(px(7.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                        .when(active, |d| d.bg(look.accent).text_color(look.on_accent))
+                        .when(!active, |d| d.bg(look.pal.field_fill().hsla()).text_color(look.pal.text().hsla()).hover(move |s| s.bg(hover)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            toggles::set_power_mode(mode);
+                            this.power = Some(mode);
+                            cx.notify();
+                        }))
+                        .child(label)
+                };
+                v_flex()
+                    .size_full()
+                    .gap(px(8.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px(px(6.))
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child("Batería"))
+                                    .child(div().text_size(px(11.5)).text_color(look.pal.text_secondary().hsla()).child(state_txt)),
+                            )
+                            .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(look.accent).child(pct_txt)),
+                    )
+                    .child(div().h(px(1.)).bg(div_c))
+                    .child(
+                        v_flex()
+                            .gap(px(5.))
+                            .px(px(4.))
+                            .child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(look.pal.text_secondary().hsla()).child("MODO DE ENERGÍA"))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap(px(5.))
+                                    .child(seg("solo-pm-eff", "Ahorro", PowerMode::Efficiency))
+                                    .child(seg("solo-pm-bal", "Equilibrado", PowerMode::Balanced))
+                                    .child(seg("solo-pm-perf", "Alto", PowerMode::Performance)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .id("solo-bat-awake")
+                            .w_full()
+                            .h(px(32.))
+                            .px(px(8.))
+                            .rounded(px(8.))
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .bg(look.pal.field_fill().hsla())
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                toggles::set_awake(!toggles::is_awake());
+                                cx.notify();
+                            }))
+                            .child(div().text_size(px(12.5)).child("Mantener pantalla activa"))
+                            .child(
+                                div()
+                                    .w(px(34.))
+                                    .h(px(18.))
+                                    .p(px(2.))
+                                    .rounded_full()
+                                    .bg(if awake { look.accent } else { look.pal.hover_fill().hsla() })
+                                    .flex()
+                                    .items_center()
+                                    .when(awake, |d| d.justify_end())
+                                    .child(div().size(px(14.)).rounded_full().bg(gpui::white())),
+                            ),
+                    )
+                    .child(div().h(px(1.)).bg(div_c))
+                    .child(self.solo_settings_footer("solo-bat-cfg", "Ajustes de Batería…", "battery", look, cx))
+                    .into_any_element()
+            }
+        }
     }
 }
 
@@ -2446,19 +2787,23 @@ impl Render for CcView {
         }
 
         let mut body = v_flex().size_full().p(px(cc_model::PAD)).gap(px(cc_model::GAP)).opacity(frame.opacity).mt(px(frame.drop_px));
-        let layout = cc_model::layout(&self.shown_now(cx));
-        // Grown panels anchor to the island below, so bottom-aligning `body` keeps the lower cards stationary without flipping alignment between closed and open details (issue 3295).
-        if grown.is_some() {
-            body = body.justify_end();
-        }
-        for s in layout.before {
-            body = body.children(self.section(s, panel_width, &look, words, cx));
-        }
-        if let Some(area) = &layout.area {
-            body = body.child(self.render_area(area, now, panel_width, &look, words, cx));
-        }
-        for s in layout.after {
-            body = body.children(self.section(s, panel_width, &look, words, cx));
+        if let Some(solo) = self.solo {
+            body = body.child(self.render_solo(solo, panel_width, &look, words, cx));
+        } else {
+            let layout = cc_model::layout(&self.shown_now(cx));
+            // Grown panels anchor to the island below, so bottom-aligning `body` keeps the lower cards stationary without flipping alignment between closed and open details (issue 3295).
+            if grown.is_some() {
+                body = body.justify_end();
+            }
+            for s in layout.before {
+                body = body.children(self.section(s, panel_width, &look, words, cx));
+            }
+            if let Some(area) = &layout.area {
+                body = body.child(self.render_area(area, now, panel_width, &look, words, cx));
+            }
+            for s in layout.after {
+                body = body.children(self.section(s, panel_width, &look, words, cx));
+            }
         }
         div()
             .id("control-centre")

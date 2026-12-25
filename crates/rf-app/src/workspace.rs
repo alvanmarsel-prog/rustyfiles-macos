@@ -1243,7 +1243,10 @@ pub fn show_settings(cx: &mut App) -> bool {
             return true;
         }
     }
-    if let Some((handle, ws)) = fallback {
+    let macos_standalone = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.macos_menubar_enabled);
+    if !macos_standalone
+        && let Some((handle, ws)) = fallback
+    {
         let shown = handle
             .update(cx, |_, window, cx| {
                 ws.update(cx, |w, cx| w.open_tab(Location::Settings, window, cx));
@@ -1275,7 +1278,7 @@ pub fn show_whats_new(cx: &mut App) -> bool {
     let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
     for (handle, ws) in list.into_iter().rev() {
         let Some(ws) = ws.upgrade() else { continue };
-        if ws.read(cx).picker.is_some() {
+        if ws.read(cx).picker.is_some() || ws.read(cx).is_standalone_settings(cx) {
             continue;
         }
         let shown = handle
@@ -2303,7 +2306,7 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
         }
         // an Open/Save picker is another app's dialog: a launch never becomes one of its tabs
         // (with only a picker open, rustyfiles started from the Start menu opened in it)
-        if ws.read(cx).picker.is_some() {
+        if ws.read(cx).picker.is_some() || ws.read(cx).is_standalone_settings(cx) {
             continue;
         }
         let on_current = handle
@@ -2349,7 +2352,7 @@ pub(crate) fn bring_forward_open_window(cx: &mut App) -> bool {
         if handle.update(cx, |_, window, _| going_away(crate::look::window::hwnd_of(window))).unwrap_or(false) {
             continue;
         }
-        if ws.read(cx).picker.is_some() {
+        if ws.read(cx).picker.is_some() || ws.read(cx).is_standalone_settings(cx) {
             continue;
         }
         let ok = handle
@@ -3165,10 +3168,25 @@ impl Workspace {
                 this.activate(a, window, cx);
             }
             (None, None) if prefs.startup == crate::settings::StartupPref::Continue && !prefs.session_tabs.is_empty() => {
-                this.append_session_tabs(&prefs.session_tabs, &prefs.session_panes, window, cx);
-                this.apply_marks(0, &prefs.session_tab_marks);
-                let a = prefs.session_active.min(this.tabs.len() - 1);
-                this.activate(a, window, cx);
+                // Never restore standalone Settings (`rustyfiles:settings`) into a Finder session window.
+                let filtered_tabs: Vec<String> = if prefs.macos_menubar_enabled {
+                    prefs
+                        .session_tabs
+                        .iter()
+                        .filter(|t| !t.eq_ignore_ascii_case("rustyfiles:settings"))
+                        .cloned()
+                        .collect()
+                } else {
+                    prefs.session_tabs.clone()
+                };
+                if filtered_tabs.is_empty() {
+                    this.open_tab(Location::Home, window, cx);
+                } else {
+                    this.append_session_tabs(&filtered_tabs, &prefs.session_panes, window, cx);
+                    this.apply_marks(0, &prefs.session_tab_marks);
+                    let a = prefs.session_active.min(this.tabs.len() - 1);
+                    this.activate(a, window, cx);
+                }
             }
             (None, None) if prefs.startup == crate::settings::StartupPref::Pages && !prefs.startup_pages.is_empty() => {
                 for t in &prefs.startup_pages {
@@ -3369,8 +3387,20 @@ impl Workspace {
         cx.notify();
     }
 
+    /// True when this window is a dedicated standalone macOS `Ajustes del Sistema` window
+    /// (single tab at `Location::Settings` in macOS mode, not Advanced Settings).
+    /// Standalone Settings behaves like its own app: it never overwrites Finder's `session_tabs`,
+    /// never steals Finder launches/tabs, and never traps multi-tab Finder windows.
+    fn is_standalone_settings(&self, cx: &App) -> bool {
+        self.picker.is_none()
+            && self.tabs.len() == 1
+            && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.macos_menubar_enabled && !s.windows_file_explorer_theme)
+            && !crate::macos_settings::is_advanced()
+            && matches!(self.tabs[0].left.read(cx).location(), Location::Settings)
+    }
+
     fn save_session(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.picker.is_some() {
+        if self.picker.is_some() || self.is_standalone_settings(cx) {
             return;
         }
         let placement = MainPlacement::capture(window, cx);
@@ -3933,6 +3963,18 @@ impl Workspace {
     }
 
     pub fn open_tab(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
+        // In macOS mode, never open Settings as a tab inside an existing Finder window — always launch standalone Settings.
+        if !self.tabs.is_empty()
+            && matches!(loc, Location::Settings)
+            && cx.global::<crate::settings::Settings>().macos_menubar_enabled
+            && !cx.global::<crate::settings::Settings>().windows_file_explorer_theme
+            && !self.is_standalone_settings(cx)
+        {
+            cx.defer(|cx| {
+                let _ = show_settings(cx);
+            });
+            return;
+        }
         // Settings, the Recycle Bin and HyperDownload's page are one tab per window: a second request goes to the tab that is there
         // (issues 281, 300, 1412). Home is not in this rule: a new tab IS a Home tab.
         // (a new tab the user asked for is never "the tab already there": with new tabs opening the current folder, the tab in front
@@ -5244,6 +5286,17 @@ impl Workspace {
     }
 
     fn navigate(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
+        // In macOS mode, `Ajustes del Sistema` is always its own standalone window — never hijack a Finder folder tab!
+        if matches!(loc, Location::Settings)
+            && cx.global::<crate::settings::Settings>().macos_menubar_enabled
+            && !cx.global::<crate::settings::Settings>().windows_file_explorer_theme
+            && !self.is_standalone_settings(cx)
+        {
+            cx.defer(|cx| {
+                let _ = show_settings(cx);
+            });
+            return;
+        }
         if matches!(loc, Location::Settings) && let Some(ix) = self.settings_tab_elsewhere(cx) {
             self.activate(ix, window, cx);
             return;
@@ -6024,11 +6077,10 @@ impl Workspace {
                     .items_center()
                     .when(pinned && !named_pin, |d| d.px(px(0.)).justify_center())
                     .when(named_pin, |d| d.px_2())
-                    // A closed shape that stands a little above the strip's bottom (issue 168: "since the base of the tab shape doesn't
-                    // rest on anything, it looks strange"): nothing under the strip continues the tab, so a tab open at the bottom
-                    // looked cut off. Over glass the selected tab is the engine's lens, whose shape is drawn standing on the strip.
-                    .when(self.tab_lens, |d| d.rounded_t(theme::RADIUS))
-                    .when(!self.tab_lens, |d| d.rounded(theme::RADIUS).mb(px(2.)))
+                    // over glass the selected tab is the engine's lens; in macOS Finder mode use sleek full-pill tabs
+                    .when(self.tab_lens && !cx.global::<crate::settings::Settings>().macos_menubar_enabled, |d| d.rounded_t(theme::RADIUS))
+                    .when(!self.tab_lens && !cx.global::<crate::settings::Settings>().macos_menubar_enabled, |d| d.rounded(theme::RADIUS).mb(px(2.)))
+                    .when(cx.global::<crate::settings::Settings>().macos_menubar_enabled, |d| d.rounded_full().mb(px(2.)))
                     .text_sm()
                     // while the tab moves (tabs open or close beside it, the window is resized) the scene paints the fill itself: the
                     // engine's lens would trail the tab (see glass::LensPhase)
@@ -7812,7 +7864,8 @@ impl Workspace {
             self.render_breadcrumb(&loc, p, window, cx).into_any_element()
         };
         let focused = self.editing_address || searching;
-        let chip = active_query.map(|q| {
+        let macos_finder = !explorer_look && cx.global::<crate::settings::Settings>().macos_menubar_enabled;
+        let mut chip = active_query.map(|q| {
             h_flex()
                 .id("search-chip")
                 .when(!chrome.compact, |d| d.flex_shrink_0())
@@ -7911,7 +7964,7 @@ impl Workspace {
             .when(searching && !chrome.compact, |d| d.child(Icon::new(L::Search).size(icon::SM).text_color(p.text_secondary)))
             .child(div().flex_1().min_w_0().overflow_hidden().child(field))
             .children(suggestions)
-            .children(chip)
+            .children(if macos_finder && !self.editing_address && !searching { None } else { chip.take() })
             .when(!chrome.compact, |d| d.child(div().w(px(1.)).h(px(18.)).mx_1().bg(p.divider)))
             // (issue 736: while searching, the globe widens the scope to every indexed drive —
             // the scope a search on Home already has; the chip of a live everywhere-search is the same thing)
@@ -7940,6 +7993,335 @@ impl Workspace {
             }));
 
         let nav_px = chrome.nav_button_px;
+        if macos_finder {
+            let folder_title: SharedString = self.active_tab().read(cx).title(cx).into();
+            let path_tip: SharedString = loc
+                .path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| folder_title.to_string())
+                .into();
+            let view_mode = self.active_tab().read(cx).view_mode;
+            let in_folder = loc.path().is_some() || loc.cloud_address().is_some();
+            let can_organize = can_sort_or_filter(&loc);
+            let preview_on = self.preview_open && !self.preview_no_room;
+
+            let pill_bg: Hsla = if p.dark { rgba(0xFFFFFF18).into() } else { rgba(0xFFFFFFCC).into() };
+            let pill_active_bg: Hsla = if p.dark { rgba(0xFFFFFF30).into() } else { rgb(0xFFFFFF).into() };
+            let pill_border: Hsla = if p.dark { rgba(0xFFFFFF22).into() } else { rgba(0x00000012).into() };
+
+            // Grouped macOS 27 `< | >` pill capsule
+            let nav_capsule = h_flex()
+                .flex_shrink_0()
+                .h(px(30.))
+                .px(px(2.))
+                .items_center()
+                .rounded_full()
+                .bg(pill_bg)
+                .border_1()
+                .border_color(pill_border)
+                .shadow_xs()
+                .child(
+                    div()
+                        .id("mac-back")
+                        .size(px(26.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .text_color(if can_back { p.text } else { p.text_tertiary })
+                        .when(can_back, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(p.hover))
+                                .active(|s| s.bg(p.pressed))
+                                .on_click(cx.listener(|this, _, window, cx| this.nav_history(window, cx, |v, cx| v.back(cx))))
+                        })
+                        .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(true, window, cx)))
+                        .when(!popups_open, |d| d.tooltip(|_, cx| rf_ui::tooltip::label(t!("Geri"), cx)))
+                        .child(Icon::new(L::ChevronLeft).size(px(15.))),
+                )
+                .child(div().w(px(1.)).h(px(14.)).bg(p.divider))
+                .child(
+                    div()
+                        .id("mac-fwd")
+                        .size(px(26.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .text_color(if can_fwd { p.text } else { p.text_tertiary })
+                        .when(can_fwd, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(p.hover))
+                                .active(|s| s.bg(p.pressed))
+                                .on_click(cx.listener(|this, _, window, cx| this.nav_history(window, cx, |v, cx| v.forward(cx))))
+                        })
+                        .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(false, window, cx)))
+                        .when(!popups_open, |d| d.tooltip(|_, cx| rf_ui::tooltip::label(t!("İleri"), cx)))
+                        .child(Icon::new(L::ChevronRight).size(px(15.))),
+                );
+
+            // Center-left: either active editable omnibar/search OR crisp macOS bold folder title
+            let center: AnyElement = if self.editing_address || searching {
+                omnibar.into_any_element()
+            } else {
+                let proxy_path = loc.path().map(Path::to_path_buf);
+                let proxy_path_r = proxy_path.clone();
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .id("mac-folder-title")
+                            .min_w_0()
+                            .max_w(px(360.))
+                            .h(px(30.))
+                            .px(px(10.))
+                            .gap_1p5()
+                            .items_center()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover))
+                            .active(|s| s.bg(p.pressed))
+                            .when(!popups_open, |d| d.tooltip(move |_, cx| rf_ui::tooltip::text(format!("{path_tip}\nClic: editar ruta · Ctrl+Clic / clic derecho: jerarquía"), cx)))
+                            .on_mouse_down(MouseButton::Right, cx.listener(move |_this, ev: &MouseDownEvent, window, cx| {
+                                if let Some(dir) = proxy_path_r.clone() {
+                                    cx.stop_propagation();
+                                    use crate::fluent_menu::{Item, Menu, MenuIcon};
+                                    let ws = cx.entity().downgrade();
+                                    let items: Vec<Item> = dir
+                                        .ancestors()
+                                        .map(|a| {
+                                            let target = a.to_path_buf();
+                                            let name = rf_core::history::display_name(a);
+                                            let ws = ws.clone();
+                                            Item::action(name, MenuIcon::Lucide(L::Folder), move |w, cx| {
+                                                let _ = ws.update(cx, |this, cx| this.navigate(Location::Path(target.clone()), w, cx));
+                                            })
+                                        })
+                                        .collect();
+                                    if !items.is_empty() {
+                                        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, ev.position, window, cx);
+                                    }
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                if ev.modifiers().control {
+                                    if let Some(dir) = proxy_path.clone() {
+                                        use crate::fluent_menu::{Item, Menu, MenuIcon};
+                                        let ws = cx.entity().downgrade();
+                                        let items: Vec<Item> = dir
+                                            .ancestors()
+                                            .map(|a| {
+                                                let target = a.to_path_buf();
+                                                let name = rf_core::history::display_name(a);
+                                                let ws = ws.clone();
+                                                Item::action(name, MenuIcon::Lucide(L::Folder), move |w, cx| {
+                                                    let _ = ws.update(cx, |this, cx| this.navigate(Location::Path(target.clone()), w, cx));
+                                                })
+                                            })
+                                            .collect();
+                                        if !items.is_empty() {
+                                            crate::fluent_menu::show(Menu { quick: Vec::new(), items }, ev.position(), window, cx);
+                                            return;
+                                        }
+                                    }
+                                }
+                                this.begin_address_edit(window, cx);
+                            }))
+                            .child(Icon::new(L::Folder).size(px(15.)).text_color(p.accent))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(folder_title),
+                            ),
+                    )
+                    .children(chip)
+                    .into_any_element()
+            };
+
+            // Segmented View Switcher Pill (Icons | List | Miller Columns)
+            let view_seg = |id: &'static str, icon: L, active: bool, tip: &'static str, mode: ViewMode, cx: &mut Context<Self>| {
+                div()
+                    .id(id)
+                    .h(px(24.))
+                    .w(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_color(if active { p.text } else { p.text_secondary })
+                    .when(active, |d| d.bg(pill_active_bg).shadow_xs())
+                    .when(!active, |d| d.hover(|s| s.bg(p.hover).text_color(p.text)))
+                    .when(!popups_open, |d| d.tooltip(move |_, cx| rf_ui::tooltip::label(tip, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.with_tab(cx, |v, cx| v.set_view_mode(mode, cx))))
+                    .child(Icon::new(icon).size(px(14.)))
+            };
+            let view_pill = h_flex()
+                .flex_shrink_0()
+                .h(px(30.))
+                .px(px(3.))
+                .gap(px(2.))
+                .items_center()
+                .rounded_full()
+                .bg(pill_bg)
+                .border_1()
+                .border_color(pill_border)
+                .shadow_xs()
+                .child(view_seg("mac-v-grid", L::LayoutGrid, view_mode == ViewMode::Grid, "Iconos", ViewMode::Grid, cx))
+                .child(view_seg("mac-v-list", L::List, view_mode == ViewMode::Details, "Lista", ViewMode::Details, cx))
+                .child(view_seg("mac-v-cols", L::Columns3, view_mode == ViewMode::Columns, "Columnas", ViewMode::Columns, cx));
+
+            // Sort/Group dropdown pill
+            let sort_spot = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+            let sort_rep = sort_spot.clone();
+            let sort_pill = h_flex()
+                .id("mac-sort")
+                .relative()
+                .flex_shrink_0()
+                .h(px(30.))
+                .px(px(9.))
+                .gap(px(3.))
+                .items_center()
+                .rounded_full()
+                .bg(pill_bg)
+                .border_1()
+                .border_color(pill_border)
+                .shadow_xs()
+                .text_color(if can_organize { p.text } else { p.text_tertiary })
+                .when(can_organize, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(p.hover))
+                        .active(|s| s.bg(p.pressed))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let pos = bar_menu_pos(sort_spot.get(), false);
+                            this.active_tab().clone().update(cx, |v, cx| v.show_bar_menu(crate::ctx_menu::BarMenu::Sort, pos, window, cx));
+                        }))
+                })
+                .when(!popups_open, |d| d.tooltip(|_, cx| rf_ui::tooltip::label(t!("Sırala ve gruplandır"), cx)))
+                .child(Icon::new(L::ArrowUpDown).size(px(13.5)))
+                .child(Icon::new(L::ChevronDown).size(px(11.)).text_color(p.text_secondary))
+                .child(canvas(move |b, _, _| sort_rep.set(b), |_, _, _, _| ()).absolute().top_0().left_0().size_full());
+
+            // Action Capsule: New Folder + Preview + More (...)
+            let more_spot = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+            let more_rep = more_spot.clone();
+            let action_capsule = h_flex()
+                .flex_shrink_0()
+                .h(px(30.))
+                .px(px(3.))
+                .gap(px(2.))
+                .items_center()
+                .rounded_full()
+                .bg(pill_bg)
+                .border_1()
+                .border_color(pill_border)
+                .shadow_xs()
+                .child(
+                    div()
+                        .id("mac-new-folder")
+                        .size(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .text_color(if in_folder { p.text } else { p.text_tertiary })
+                        .when(in_folder, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(p.hover))
+                                .active(|s| s.bg(p.pressed))
+                                .on_click(|_, w, cx| w.dispatch_action(Box::new(NewFolder), cx))
+                        })
+                        .when(!popups_open, |d| d.tooltip(|_, cx| rf_ui::tooltip::label(t!("Yeni klasör"), cx)))
+                        .child(Icon::new(L::FolderPlus).size(px(14.))),
+                )
+                .child(
+                    div()
+                        .id("mac-preview")
+                        .size(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_color(if preview_on { p.accent } else { p.text_secondary })
+                        .when(preview_on, |d| d.bg(pill_active_bg))
+                        .hover(|s| s.bg(p.hover).text_color(p.text))
+                        .when(!popups_open, |d| d.tooltip(|_, cx| rf_ui::tooltip::label(t!("Önizleme bölmesi  (Alt+P)"), cx)))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx)))
+                        .child(Icon::new(L::PanelRight).size(px(14.))),
+                )
+                .child(
+                    div()
+                        .id("mac-more")
+                        .relative()
+                        .size(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .text_color(if in_folder { p.text } else { p.text_tertiary })
+                        .when(in_folder, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(p.hover))
+                                .active(|s| s.bg(p.pressed))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let pos = bar_menu_pos(more_spot.get(), false);
+                                    this.active_tab().clone().update(cx, |v, cx| v.show_bar_menu(crate::ctx_menu::BarMenu::More, pos, window, cx));
+                                }))
+                        })
+                        .when(!popups_open, |d| d.tooltip(|_, cx| rf_ui::tooltip::label(t!("Diğer"), cx)))
+                        .child(Icon::new(L::Ellipsis).size(px(14.)))
+                        .child(canvas(move |b, _, _| more_rep.set(b), |_, _, _, _| ()).absolute().top_0().left_0().size_full()),
+                );
+
+            // Compact Search Pill (expands into full omnibar when clicked)
+            let search_pill = (!searching).then(|| {
+                let compact_search = available_width < 760.0;
+                h_flex()
+                    .id("mac-search-pill")
+                    .flex_shrink_0()
+                    .h(px(30.))
+                    .when(compact_search, |d| d.w(px(30.)).justify_center())
+                    .when(!compact_search, |d| d.w(px(148.)).px(px(10.)).gap_1p5())
+                    .items_center()
+                    .rounded_full()
+                    .bg(pill_bg)
+                    .border_1()
+                    .border_color(pill_border)
+                    .shadow_xs()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover).text_color(p.text))
+                    .when(!popups_open, |d| d.tooltip(|_, cx| rf_ui::tooltip::label(t!("Ara  (Ctrl+F)"), cx)))
+                    .on_click(cx.listener(|this, _, window, cx| this.enter_search(window, cx)))
+                    .child(Icon::new(L::Search).size(px(13.5)))
+                    .when(!compact_search, |d| d.child("Buscar"))
+            });
+
+            return h_flex()
+                .w_full()
+                .min_w_0()
+                .h(px(44.))
+                .px_3()
+                .gap_2()
+                .items_center()
+                .child(nav_capsule)
+                .child(center)
+                .when(!self.editing_address && !searching, |d| d.child(view_pill).child(sort_pill).child(action_capsule))
+                .children(search_pill)
+                .child(crate::status_center::render_button(&self.ops, p, cx));
+        }
+
         h_flex()
             .w_full()
             .min_w_0()
@@ -9639,6 +10021,7 @@ impl Workspace {
         // the room at the right is the wide scrollbar's track: the thin one is drawn over the rows and needs none, and with room kept
         // for it anyway the rows, their highlight and the drives' bars stopped 20 px short of the sidebar's edge (issue 4608)
         let bar_room = if classic_bar { f32::from(scroll::CLASSIC_TRACK) } else { 0. };
+        let header_color = if cx.global::<crate::settings::Settings>().macos_menubar_enabled { p.text_secondary } else { p.text_tertiary };
         let header = |t: &'static str| {
             if rail {
                 let d = div().mx_2().my(px(if extra_compact { 4. } else { 8. })).h(px(1.));
@@ -9650,7 +10033,7 @@ impl Workspace {
                 .pb(px(if extra_compact { 2. } else { 4. }))
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text_tertiary)
+                .text_color(header_color)
                 .child(t);
             if explorer_look { d.flex_shrink_0() } else { d }
         };
@@ -10547,11 +10930,29 @@ impl Workspace {
                     .on_click(move |_, _, _| open_in_ide(dir.clone(), ide.clone()))
             })
         };
+        let macos_status = cx.global::<crate::settings::Settings>().macos_menubar_enabled
+            && !cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+        let free_space_text: Option<String> = (macos_status && in_folder).then(|| {
+            let cur_path = self.active_tab().read(cx).location().path().map(|p| p.to_string_lossy().to_ascii_lowercase());
+            cur_path.and_then(|cp| {
+                let places = self.places.read(cx);
+                places
+                    .drives
+                    .iter()
+                    .find(|d| cp.starts_with(&d.root.to_string_lossy().to_ascii_lowercase()))
+                    .filter(|d| d.free > 0)
+                    .map(|d| format!("{} disponibles", format::size(d.free)))
+            })
+        }).flatten();
         let mut left = h_flex().gap_3();
         let mut busy = false;
         let mut has_dur = false;
         if in_folder {
-            left = left.child(crate::i18n::items(count));
+            let count_label = match &free_space_text {
+                Some(free) => format!("{}, {free}", crate::i18n::items(count)),
+                None => crate::i18n::items(count),
+            };
+            left = left.child(count_label);
             if sel > 0 {
                 let (s, dur_shown) = format_selection_status(sel, sel_size, has_dir, sel_dur);
                 has_dur = dur_shown;
@@ -10606,7 +11007,7 @@ impl Workspace {
         });
         let perf = cx.global::<crate::settings::Settings>().show_perf_info;
         h_flex()
-            .h(px(32.))
+            .h(px(if macos_status { 26. } else { 32. }))
             .flex_shrink_0()
             .px_3()
             .items_center()
@@ -10615,11 +11016,13 @@ impl Workspace {
             .border_color(p.divider)
             .text_xs()
             .text_color(p.text_secondary)
+            .when(macos_status, |d| d.child(div().flex_1()))
             .child(left)
             // a running operation's progress (Settings → Aktarım ilerlemesi → Durum çubuğu)
             .children(strip)
             .child(
                 h_flex()
+                    .when(macos_status, |d| d.flex_1().justify_end())
                     .gap_3()
                     .items_center()
                     .children(git.map(|g| {
@@ -12406,23 +12809,69 @@ impl Render for Workspace {
         } else {
             0.
         };
+        let macos_finder_chrome = !windows_theme && cx.global::<crate::settings::Settings>().macos_menubar_enabled;
+        let standalone_settings = self.is_standalone_settings(cx);
         // the accent wash of the selected tab (Settings › Appearance › Theme): only that colour changes, so the rest of the title bar is
         // drawn as before
-        let titlebar = {
+        let titlebar: AnyElement = if standalone_settings {
+            p.title_bar(
+                px(36.),
+                h_flex()
+                    .h_full()
+                    .w(px(titlebar_content_width(self.viewport_w, 0.)))
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .child(Icon::new(L::Settings).size(px(14.)).text_color(p.text_secondary))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("Ajustes del Sistema"),
+                    )
+                    .child(
+                        h_flex()
+                            .id("settings-open-finder")
+                            .ml_2()
+                            .h(px(22.))
+                            .px_2p5()
+                            .gap_1p5()
+                            .rounded_full()
+                            .bg(p.hover)
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(p.text_secondary)
+                            .hover(|s| s.text_color(p.text))
+                            .on_click(|_, _, cx| {
+                                cx.defer(|cx| {
+                                    if !bring_forward_open_window(cx) {
+                                        let _ = crate::open_main_window_made(Some(Location::Home), None, None, cx);
+                                    }
+                                });
+                            })
+                            .child(Icon::new(L::Folder).size(px(11.5)).text_color(p.accent))
+                            .child("Abrir Finder"),
+                    ),
+            )
+            .into_any_element()
+        } else {
             let mut hp = p;
             if cx.global::<crate::settings::Settings>().accent_active_tab {
                 hp.tab_active = theme::wash(p.tab_active, p.accent, theme::accent_wash_amount(&p) * 2.);
             }
-            self.render_titlebar(&hp, window, cx)
+            self.render_titlebar(&hp, window, cx).into_any_element()
         };
         self.tab_lens = false;
         let strip_frame = crate::glass::StripFrame {
-            on_screen: true,
+            on_screen: !standalone_settings,
             tab_claimed: self.tab_lens_claimed,
             plus_claimed: self.plus_lens_claimed,
         };
-        let toolbar = self.render_toolbar((self.viewport_w - vtab_w).max(0.), &p, window, cx);
-        let bookmarks_bar = self.render_bookmarks_bar(&p, window, cx);
+        let toolbar: Option<AnyElement> = (!standalone_settings)
+            .then(|| self.render_toolbar((self.viewport_w - vtab_w).max(0.), &p, window, cx).into_any_element());
+        let bookmarks_bar = if standalone_settings { None } else { self.render_bookmarks_bar(&p, window, cx) };
         // the command bar acts on the tab's list: not in Settings, nor on Home's shelves…
         // (the Windows look keeps it on Home too by default, greyed out as Explorer's is: it went away and the page jumped up,
         // issue 229; its own switch can hide it there, issue 1734)
@@ -12432,7 +12881,10 @@ impl Render for Workspace {
             if s.windows_file_explorer_theme { s.commandbar_on_home_explorer_look } else { s.commandbar_on_home }
         };
         let shows_files = matches!(self.active_tab().read(cx).location(), Location::Path(_) | Location::Search { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. } | Location::RecycleBin);
-        let show_commandbar = shows_files || (on_home && matches!(self.active_tab().read(cx).location(), Location::Home));
+        let is_bin = matches!(self.active_tab().read(cx).location(), Location::RecycleBin);
+        // In macOS Finder mode the unified toolbar + Top Universal Menu Bar replace the Windows 11 command ribbon
+        // (keep the Recycle Bin bar so Empty/Restore stay one click away).
+        let show_commandbar = !standalone_settings && (!macos_finder_chrome || is_bin) && (shows_files || (on_home && matches!(self.active_tab().read(cx).location(), Location::Home)));
         let commandbar = (show_commandbar && show_toolbar).then(|| self.render_commandbar(&p, window, cx).into_any_element());
         // (Settings › "The command bar over the list only" keeps it over the list in the Windows look too, clear of the sidebar)
         let over_list = cx.global::<crate::settings::Settings>().commandbar_over_list;
@@ -12443,7 +12895,7 @@ impl Render for Workspace {
         // Adaptive layout (as Files does): a narrow window gives the list its room first by
         // hiding the preview, then the sidebar. The settings themselves are not changed.
         let side_w = if self.sidebar_rail { RAIL_W } else { self.sidebar_w };
-        let show_sidebar = main_sidebar_visible(self.sidebar_open, self.compact.is_some(), self.viewport_w, side_w, vtab_w);
+        let show_sidebar = !standalone_settings && main_sidebar_visible(self.sidebar_open, self.compact.is_some(), self.viewport_w, side_w, vtab_w);
         // (at the right this is the old rule, `viewport_w >= preview_w + LIST_MIN + sidebar`; at the bottom the height decides)
         let preview_bottom = self.preview_at_bottom(cx);
         let side_used = if show_sidebar { side_w } else { 0. };
@@ -12665,27 +13117,34 @@ impl Render for Workspace {
         // as Windows' own titles have ("Downloads - File Explorer"); the em dash was the odd one out on the taskbar
         // and in Alt+Tab (discussion 861, issue #4851).
         let folder_title = self.active_tab().read(cx).title(cx);
-        let title = window_title_for(self.tabs[self.active].name.as_deref(), &folder_title);
+        let title = if standalone_settings {
+            "Ajustes del Sistema".to_string()
+        } else {
+            window_title_for(self.tabs[self.active].name.as_deref(), &folder_title)
+        };
         if title != self.last_title {
             window.set_window_title(&title);
             self.last_title = title;
         }
         // Keep the saved session current (so it survives a crash or forced shutdown).
-        let (session, panes, marks) = self.session_now(cx);
-        let key = session_key(&session, &panes, &marks);
-        if key != self.last_session && self.picker.is_none() {
-            self.last_session = key;
-            let active = self.active;
-            cx.defer(move |cx| {
-                cx.update_global::<crate::settings::Settings, _>(|s, _| {
-                    s.session_tabs = session;
-                    s.session_panes = panes;
-                    s.session_tab_marks = marks;
-                    s.session_active = active;
+        // Standalone `Ajustes del Sistema` windows never overwrite Finder's saved tabs!
+        if !standalone_settings && self.picker.is_none() {
+            let (session, panes, marks) = self.session_now(cx);
+            let key = session_key(&session, &panes, &marks);
+            if key != self.last_session {
+                self.last_session = key;
+                let active = self.active;
+                cx.defer(move |cx| {
+                    cx.update_global::<crate::settings::Settings, _>(|s, _| {
+                        s.session_tabs = session;
+                        s.session_panes = panes;
+                        s.session_tab_marks = marks;
+                        s.session_active = active;
+                    });
+                    let snapshot = cx.global::<crate::settings::Settings>().clone();
+                    std::thread::spawn(move || snapshot.save());
                 });
-                let snapshot = cx.global::<crate::settings::Settings>().clone();
-                std::thread::spawn(move || snapshot.save());
-            });
+            }
         }
         let tab_state = self.tabs[self.active].clone();
         let content: AnyElement = match &tab_state.right {
@@ -12986,9 +13445,11 @@ impl Render for Workspace {
                         .shadow_lg()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(ql)
-                        .with_animation("ql-in", Animation::new(std::time::Duration::from_millis(140)).with_easing(ease_out_quint()), |el, t| {
-                            el.opacity(t)
-                        }),
+                        .with_animation(
+                            "ql-in",
+                            Animation::new(std::time::Duration::from_millis(185)).with_easing(|t| rf_win::dock::spring::curve_with(t, 0.14)),
+                            |el, t| el.opacity(t.clamp(0.0, 1.0)).mt(px((1.0 - t) * 16.0)),
+                        ),
                 )
         });
         let preview = if pane_shown && !preview_bottom {
@@ -13484,7 +13945,7 @@ impl Render for Workspace {
                     .min_w_0()
                     .min_h_0()
                     .child(titlebar)
-                    .child(toolbar)
+                    .children(toolbar)
                     .children(bookmarks_bar)
                     .children(top_commandbar)
                     .child(content_area)

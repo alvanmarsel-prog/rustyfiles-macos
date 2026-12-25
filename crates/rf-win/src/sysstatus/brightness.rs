@@ -115,6 +115,12 @@ pub fn read_once() -> BrightnessSnapshot {
     first_reading().1
 }
 
+/// Fast non-blocking read of a laptop's internal LCD panel brightness (`\\.\LCD`), returning
+/// `None` on desktop monitors without an internal backlight interface.
+pub fn read_lcd_once() -> Option<BrightnessSnapshot> {
+    Lcd::open()?.read()
+}
+
 /// How many times the first reading is tried, and the wait between tries. A monitor that has not been spoken to for a while can
 /// miss a DDC/CI transfer (seen on the development machine: a read now and then fails and the next one works), so a monitor is only
 /// called unavailable after a few tries. Only the first reading of a panel opening is repeated, and only when it fails.

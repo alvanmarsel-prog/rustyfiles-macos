@@ -52,6 +52,12 @@ pub fn settings_args() -> Vec<String> {
     vec!["--settings=overview".to_string()]
 }
 
+/// Opens our standalone macOS System Settings window directly on a specific section
+/// (e.g. `"wifi"`, `"bluetooth"`, `"sound"`, `"battery"`, `"privacy"`, `"appearance"`, `"dock"`).
+pub fn open_macos_settings(section: &'static str) {
+    run_rustyfiles(vec![format!("--settings={section}")]);
+}
+
 /// The command line that opens a folder with `path` selected in it: Explorer's own `/select,` form, which rustyfiles takes.
 pub fn show_in_folder_args(path: &std::path::Path) -> Vec<String> {
     vec![format!("/select,{}", path.display())]
@@ -59,6 +65,8 @@ pub fn show_in_folder_args(path: &std::path::Path) -> Vec<String> {
 
 pub fn open_place(place: Place) {
     match place {
+        Place::Launchpad => {}
+        Place::Settings => run_rustyfiles(settings_args()),
         Place::TaskManager => open_task_manager(),
         _ => run_rustyfiles(place_args(place)),
     }
@@ -159,6 +167,11 @@ pub fn click_app(app: &DockApp, foreground: isize) {
     perform(rf_win::dock::model::click_action(&app.windows, foreground, rf_win::window::is_minimized(foreground)), app.launch.clone(), |_| {});
 }
 
+/// Runs an explicit dock [`ClickAction`] (used by macOS Dock mode to always raise active apps instead of minimizing).
+pub fn perform_click_action(action: ClickAction, app: &DockApp) {
+    perform(action, app.launch.clone(), |_| {});
+}
+
 /// [`click_app`] that says how it went: `done` is called from the worker thread when the action is over, with `None` when it worked and
 /// with the sentence for the user (`shellless::start_failure_text`, the one the Start panel shows) when it failed. The dock's icon shakes
 /// on it.
@@ -166,8 +179,12 @@ pub fn click_app_reporting(app: &DockApp, foreground: isize, done: impl FnOnce(O
     perform(rf_win::dock::model::click_action(&app.windows, foreground, rf_win::window::is_minimized(foreground)), app.launch.clone(), done);
 }
 
-/// A middle click on an app: another instance.
+/// A middle click on an app: another instance (for Finder/rustyfiles, explicitly opens a fresh independent window).
 pub fn middle_click_app(app: &DockApp) {
+    if app.key.to_lowercase().contains("rustyfiles") || app.name.eq_ignore_ascii_case("Finder") {
+        run_rustyfiles(vec![rf_win::jumplist::NEW_WINDOW_ARG.to_string()]);
+        return;
+    }
     perform(rf_win::dock::model::middle_click_action(), app.launch.clone(), |_| {});
 }
 

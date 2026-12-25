@@ -624,22 +624,41 @@ impl DesktopView {
         };
         let (from, to) = (dir.join(&r.old), dir.join(&new_name));
         let (old_id, new_id) = (ItemId::user(&r.old), ItemId::user(&new_name));
+        let handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             if let Some(rx) = confirm
                 && !rx.await.unwrap_or(false)
             {
                 return;
             }
+            // Release any open Finder/watcher handles under a renamed Desktop folder (issue 1236).
+            let _ = cx.update(|cx| crate::workspace::release_paths(std::slice::from_ref(&from), cx));
             // the shell's rename engine on a thread of its own, as the file list does it (not on a pool thread that other work shares)
-            let (f2, n2) = (from.clone(), new_name.clone());
-            let (tx, rx) = oneshot::channel::<anyhow::Result<bool>>();
-            let spawned = std::thread::Builder::new().name("rf-op-rename".into()).spawn(move || {
-                let _ = tx.send(fileops::rename(&f2, &n2));
-            });
-            if spawned.is_err() {
-                return;
-            }
-            match rx.await.unwrap_or(Ok(false)) {
+            let result = loop {
+                let (f2, n2) = (from.clone(), new_name.clone());
+                let (tx, rx) = oneshot::channel::<anyhow::Result<bool>>();
+                let spawned = std::thread::Builder::new().name("rf-op-rename".into()).spawn(move || {
+                    let _ = tx.send(fileops::rename(&f2, &n2));
+                });
+                if spawned.is_err() {
+                    return;
+                }
+                let r = rx.await.unwrap_or(Ok(false));
+                if matches!(&r, Err(e) if e.is::<fileops::InUse>())
+                    && crate::ops::settle_in_use(
+                        vec![from.clone()],
+                        t!("Başka bir programda açık olduğu için yeniden adlandırılamıyor."),
+                        false,
+                        handle,
+                        cx,
+                    )
+                    .await
+                {
+                    continue;
+                }
+                break r;
+            };
+            match result {
                 Ok(true) => {
                     crate::undo::push(crate::undo::UndoOp::Renamed { from: from.clone(), to: to.clone() });
                     cx.update(|cx| crate::tags::update(cx, |t| t.moved(&from, &to)));
@@ -654,7 +673,7 @@ impl DesktopView {
                 Ok(false) => {}
                 Err(e) => {
                     log::warn!("desktop rename: {e:#}");
-                    let text = format!("{}: {e:#}", t!("Yeniden adlandırılamadı"));
+                    let text = format!("{}: {}", t!("Yeniden adlandırılamadı"), crate::shellless::op_failure_text(&e));
                     let _ = this.update(cx, |v, cx| v.say(&text, cx));
                 }
             }

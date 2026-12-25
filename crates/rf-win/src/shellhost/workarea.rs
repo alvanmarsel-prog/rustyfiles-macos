@@ -84,7 +84,14 @@ pub fn target(monitor: Rect, thickness: i32) -> Rect {
 }
 
 pub fn target_on(monitor: Rect, thickness: i32, edge: DockEdge) -> Rect {
-    let [left, top, right, bottom] = rf_shellguard::tbwork::monitor_less_band_on([monitor.left, monitor.top, monitor.right, monitor.bottom], thickness, edge);
+    target_on_with_top(monitor, thickness, edge, 0)
+}
+
+pub fn target_on_with_top(monitor: Rect, thickness: i32, edge: DockEdge, top_band: i32) -> Rect {
+    let [left, mut top, right, bottom] = rf_shellguard::tbwork::monitor_less_band_on([monitor.left, monitor.top, monitor.right, monitor.bottom], thickness, edge);
+    if top_band > 0 {
+        top = (top + top_band).min(bottom - 1);
+    }
     Rect { left, top, right, bottom }
 }
 
@@ -110,6 +117,19 @@ impl WorkAreaKeeper {
     }
 
     pub fn apply_on(&mut self, state: &dyn ShellState, setter: &mut dyn WorkAreaSetter, thickness: Option<i32>, monitor: Rect, work: Rect, edge: DockEdge) -> Done {
+        self.apply_on_with_top(state, setter, thickness, monitor, work, edge, 0)
+    }
+
+    pub fn apply_on_with_top(
+        &mut self,
+        state: &dyn ShellState,
+        setter: &mut dyn WorkAreaSetter,
+        thickness: Option<i32>,
+        monitor: Rect,
+        work: Rect,
+        edge: DockEdge,
+        top_band: i32,
+    ) -> Done {
         // lock 1: the shell is looked at now, not remembered
         let shell = state.shell();
         if shell != Shell::Nobody {
@@ -121,7 +141,7 @@ impl WorkAreaKeeper {
         }
         match thickness {
             Some(t) => {
-                let want = target_on(monitor, t, edge);
+                let want = target_on_with_top(monitor, t, edge, top_band);
                 if work == want {
                     // Already as wanted. When it is not from this keeper (a host that ran before set it and was restarted: the work
                     // area outlives the process), it is adopted: the band is ours, or the islands would be placed from the shrunken
@@ -235,6 +255,7 @@ mod tests {
     #[test]
     fn the_target_is_the_monitor_less_the_band_at_the_bottom() {
         assert_eq!(target(MON, 78), Rect::new(0, 0, 2560, 1362));
+        assert_eq!(target_on_with_top(MON, 78, DockEdge::Bottom, 28), Rect::new(0, 28, 2560, 1362));
         assert_eq!(target(MON, 0), Rect::new(0, 0, 2560, 1439), "a band is at least one pixel");
         assert_eq!(target(Rect::new(0, 0, 100, 50), 500), Rect::new(0, 0, 100, 1), "never an empty or inverted work area");
     }

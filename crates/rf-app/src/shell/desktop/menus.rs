@@ -193,7 +193,7 @@ impl DesktopView {
             });
         let archives = ids.iter().all(|i| self.item(i).is_some_and(|it| rf_archive::is_supported(std::path::Path::new(&it.name))));
         let ctx = ItemCtx { read_only: self.read_only(), bin_full, bin_locked: self.is_scratch(), compress: cx.global::<crate::settings::Settings>().menu.compress, archives, dock_pin };
-        let items: Vec<Item> = item_menu(&kinds, ctx)
+        let mut items: Vec<Item> = item_menu(&kinds, ctx)
             .into_iter()
             .map(|row| match row {
                 Row::Sep => Item::Separator,
@@ -202,6 +202,16 @@ impl DesktopView {
             })
             .collect();
         let q = item_quick(&kinds, ctx);
+        let macos_menu = cx.global::<crate::settings::Settings>().macos_menubar_enabled
+            && !cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+        if macos_menu && q.rename {
+            let at = items.iter().position(|it| matches!(it, Item::Separator)).unwrap_or(items.len());
+            items.insert(
+                at,
+                Item::action(t!("Yeniden adlandır"), icon(L::TextCursorInput), act(&me, |v, w, cx| v.begin_rename(w, cx)))
+                    .hint(crate::keymap_editor::menu_keys("F2", cx)),
+            );
+        }
         let quick = vec![
             Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), q.cut, act(&me, |v, _, cx| v.copy_selection(Transfer::Move, cx))),
             Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), q.copy, act(&me, |v, _, cx| v.copy_selection(Transfer::Copy, cx))),

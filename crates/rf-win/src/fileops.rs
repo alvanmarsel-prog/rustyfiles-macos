@@ -587,6 +587,19 @@ pub fn rename(path: &Path, new_name: &str) -> anyhow::Result<bool> {
         rename_no_replace(path, &to)?;
         return Ok(true);
     }
+    // When running in shell mode without Explorer (only ShellAppRuntime owns GetShellWindow),
+    // try a direct MoveFileExW first: it avoids shell-extension / OneDrive COM quirks while still
+    // reporting InUse cleanly and falling back to IFileOperation for UAC-protected locations.
+    if crate::shellhost::mode::detect() == crate::shellhost::mode::ShellMode::Shell {
+        let to = path.with_file_name(new_name);
+        match rename_no_replace(path, &to) {
+            Ok(()) => return Ok(true),
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => return Err(InUse.into()),
+            Err(e) => {
+                log::debug!("rename: direct MoveFileExW fell back to shell engine: {e}");
+            }
+        }
+    }
     // First with the shell's error windows off: an item another program holds comes back as `InUse`, and the app says so in its own
     // window, naming the programs (Windows' "Folder In Use" came up instead of ours). Any other failure (a folder
     // that needs administrator rights) goes through the shell's own windows again, as before.

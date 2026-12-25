@@ -1192,6 +1192,14 @@ fn region_differs(last: Option<&[hit::Part]>, parts: &[hit::Part]) -> bool {
 }
 
 /// Shows or hides the islands of one dock (a full-screen application is in front on its monitor, or left it).
+/// Pure macOS bottom Dock mode: when the Top Menu Bar is active and `dock_pure_macos` is on,
+/// hide the bottom-left (Start/Search) and bottom-right (Clock/Tray) Windows pills so only the
+/// centered macOS app Dock sits at the bottom edge.
+fn pure_macos_dock(cx: &App) -> bool {
+    cx.try_global::<Settings>()
+        .is_some_and(|s| s.macos_menubar_enabled && s.dock_pure_macos)
+}
+
 fn apply_visibility(mon: MonId, cx: &mut App) {
     // A slide that takes the dock away is left to run: it hides the islands at its end anyway. Stopped here, the dock vanished in the
     // middle of its slide whenever a full-screen program came in front during it: the Windows key that put the Start panel away over
@@ -1222,26 +1230,34 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
     let Some(host) = cx.try_global::<Host>() else { return };
     let Some(dock) = host.dock(mon) else { return };
     let visible = !dock.fullscreen && !dock.tucked;
+    let pure_macos = pure_macos_dock(cx);
     let for_fullscreen = dock.fullscreen;
     // (a slide left to run hides and puts back the islands itself)
-    let hwnds: Vec<isize> = if leaving { Vec::new() } else { dock.placed.iter().map(|p| p.hwnd).collect() };
+    let mut show_hwnds: Vec<isize> = Vec::new();
+    let mut hide_hwnds: Vec<isize> = Vec::new();
+    if !leaving {
+        for p in &dock.placed {
+            let side_hidden = pure_macos && p.kind != Kind::Middle;
+            if visible && !side_hidden {
+                show_hwnds.push(p.hwnd);
+            } else {
+                hide_hwnds.push(p.hwnd);
+            }
+        }
+    }
     let home: Vec<(isize, Rect)> = if stopped == Some(true) { island_windows(dock) } else { Vec::new() };
     let panel_here = host.active_dock().id == mon;
     on_message_loop(cx, move || {
         // (hidden before they are put back: a slide away stopped by a full-screen program moved the islands back while they were
         // still shown, and the dock flashed up at its place for a frame before it went (issue 2718))
-        if !visible {
-            for h in &hwnds {
-                island::set_visible(*h, false);
-            }
+        for h in &hide_hwnds {
+            island::set_visible(*h, false);
         }
         for (h, r) in home {
             island::place(h, r);
         }
-        if visible {
-            for h in hwnds {
-                island::set_visible(h, true);
-            }
+        for h in &show_hwnds {
+            island::set_visible(*h, true);
         }
     });
     // a panel above an island hidden for a full-screen program would float on its own. Not for an auto-hidden dock: a panel opens
@@ -1254,6 +1270,9 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
     super::corners::refresh(cx);
     super::gaps::refresh(cx);
     super::band_backdrop::refresh(cx);
+    if mon.is_home() {
+        super::menubar::sync_fullscreen(for_fullscreen, cx);
+    }
 }
 
 /// Per-monitor inputs for the maximised-dock backdrop animator (`band_backdrop.rs`).
@@ -2906,6 +2925,9 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     super::bin_feed::on_settings(cx);
     super::band_backdrop::on_settings(cx);
     super::hyperisland::on_settings(cx);
+    super::menubar::on_settings(cx);
+    super::hud::on_settings(cx);
+    apply_visibility(MonId::HOME, cx);
     if repaint {
         cx.refresh_windows();
     }
@@ -3001,6 +3023,10 @@ pub fn shutdown(cx: &mut App) {
     super::bin_feed::stop(cx);
     super::band_backdrop::stop(cx);
     super::hyperisland::stop(cx);
+    super::launchpad::stop(cx);
+    super::hud::stop(cx);
+    super::min_anim::stop(cx);
+    super::menubar::stop(cx);
     let mut host = cx.remove_global::<Host>();
     // the news the Settings page read about the parts goes with the dock
     super::parts_status::stop();
@@ -3227,7 +3253,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     }
     let dark = env.dark;
     on_message_loop(cx, move || start_windows(setup, dark));
-    if fullscreen {
+    if fullscreen || pure_macos_dock(cx) {
         apply_visibility(MonId::HOME, cx);
     }
     apply_reserve(cx);
@@ -3239,6 +3265,9 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     super::gaps::on_settings(cx);
     // HyperIsland (nothing runs while the setting is off)
     super::hyperisland::on_settings(cx);
+    // macOS Universal Top Menu Bar
+    super::menubar::on_settings(cx);
+    super::hud::on_settings(cx);
     // the Recycle Bin's icon follows the bin (nothing runs while the bin is hidden)
     super::bin_feed::on_settings(cx);
     // the thin dock first so `ThinHost` is ready before `band_backdrop::start` reads its state (issue 1065)

@@ -403,6 +403,21 @@ pub enum DockMagnify {
     Full,
 }
 
+/// macOS-style window minimize & restore animation effect (Ajustes del Sistema -> Escritorio y Dock).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MinimizeEffect {
+    /// Efecto Aladino (Genie Effect): iconic macOS curved Bezier funnel into/out of the Dock icon.
+    #[default]
+    Genie,
+    /// Efecto de escala (Scale Effect): smooth uniform spring zoom directly into/out of the Dock icon.
+    Scale,
+    /// Efecto Succión (Suck Effect): classic hidden macOS parabolic vortex suction into the Dock icon.
+    Suck,
+    /// Standard Windows DWM minimize animation.
+    System,
+}
+
 /// Backdrop strip behind the Dock in the reserved screen band while a maximised window is on that monitor (or always when `dock_backdrop_always` is on; issue 984).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -2411,6 +2426,14 @@ pub struct Settings {
     pub dock_hyperisland_lock_keys: bool,
     /// Do not pop up HyperIsland for song changes while a full-screen program is on that monitor, borderless included (off; issue 4747).
     pub dock_hyperisland_hide_music_fullscreen: bool,
+    /// macOS-style Universal Top Menu Bar (28 px frosted bar at top of screen with live active-app menus, Spotlight, Control Center, and clock).
+    pub macos_menubar_enabled: bool,
+    /// macOS-style traffic-light window controls (close/minimize/maximize circles on the left side of rustyfiles title bars).
+    pub macos_window_controls: bool,
+    /// Pure macOS bottom Dock mode: when the top menu bar is active, hide the bottom left/right islands so only the centered app Dock sits at the bottom.
+    pub dock_pure_macos: bool,
+    /// macOS window minimize & restore animation effect (Genie / Scale / Suck / System).
+    pub macos_minimize_effect: MinimizeEffect,
     /// A middle click on a window's card in the hover preview asks that window to close, as on Windows' taskbar (off).
     pub dock_preview_middle_close: bool,
     /// A middle click on a running app's icon in the dock asks the window used last to close instead of starting another
@@ -3101,6 +3124,10 @@ impl Default for Settings {
             dock_hyperisland: false,
             dock_hyperisland_lock_keys: false,
             dock_hyperisland_hide_music_fullscreen: false,
+            macos_menubar_enabled: true,
+            macos_window_controls: false,
+            dock_pure_macos: true,
+            macos_minimize_effect: MinimizeEffect::Genie,
             dock_preview_middle_close: false,
             dock_middle_click_close: false,
             dock_app_menu: true,

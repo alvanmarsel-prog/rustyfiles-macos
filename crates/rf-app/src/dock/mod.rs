@@ -62,6 +62,7 @@ mod grow_host;
 mod grow_head;
 mod grow_view;
 mod host;
+pub(crate) mod hud;
 // HyperIsland: the middle island grows upwards for short alerts (a setting, off by default)
 pub(crate) mod hyperisland;
 pub(crate) use host::{dock_edge, secondary_dock_monitors};
@@ -73,9 +74,12 @@ mod icons;
 mod jump_source;
 // the input language shown at the caret when it was switched (a setting, off by default)
 mod lang_hint;
+pub(crate) mod launchpad;
 mod left;
 pub(crate) mod look;
+pub(crate) mod menubar;
 mod middle;
+pub(crate) mod min_anim;
 mod notif_model;
 mod notif_state;
 mod notif_view;

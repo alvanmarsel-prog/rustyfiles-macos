@@ -1,10 +1,17 @@
 //! Persistent user settings: the values live in the rf-settings crate; here is what a change does in the program.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::*;
 
 pub use rf_settings::*;
+
+static MACOS_WINDOW_CONTROLS: AtomicBool = AtomicBool::new(true);
+
+/// Whether rustyfiles windows render macOS traffic-light buttons on the left side of the title bar.
+pub fn macos_window_controls() -> bool {
+    MACOS_WINDOW_CONTROLS.load(Ordering::Relaxed)
+}
 #[cfg(target_os = "linux")]
 use crate::gpui_platform_windows;
 
@@ -128,6 +135,7 @@ impl SettingsExt for Settings {
             IconThemePref::Freedesktop => 2,
             IconThemePref::Windows | IconThemePref::Legacy => 0,
         }, Ordering::Relaxed);
+        MACOS_WINDOW_CONTROLS.store(self.macos_window_controls, Ordering::Relaxed);
         *ICON_PACK.get_or_init(|| parking_lot::RwLock::new(String::new())).write() = self.icon_theme_pack.clone();
         // the card's busy-then-CPU move of Auto is the window layer's policy, and it is off until asked; a chosen Gpu or Cpu is applied now
         // (the interface moves within half a second), an explicit RUSTYFILES_RENDERER wins (debugging)
@@ -308,6 +316,7 @@ pub(crate) fn window_theme_changed(old: &Settings, new: &Settings) -> bool {
     old.theme != new.theme || old.theme_folder != new.theme_folder || old.accent_color != new.accent_color
         || old.menu_material != new.menu_material || old.font != new.font || old.text_percent != new.text_percent
         || old.windows_file_explorer_theme != new.windows_file_explorer_theme || old.explorer_metrics != new.explorer_metrics
+        || old.macos_window_controls != new.macos_window_controls
 }
 
 /// How many times the settings were changed through [`update`] or [`update_live`] in this process: what Settings compares before it

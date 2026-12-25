@@ -356,7 +356,20 @@ impl Palette {
             // Over the glass the two washes are the veil: Mica is already a quiet, nearly opaque tone, the glass is the live screen.
             // At the strength made for Mica they hid two thirds of it in the dark theme (too black), so the default is half
             // of that; the HyperGlass "surface wash" setting moves it either way.
-            (p.window_bg.a, p.content_bg.a) = glass_washes(p.dark, crate::settings::hg_surface());
+            // macOS 27 Golden Gate style: when a custom theme explicitly asks for a crisp high-opacity content surface
+            // (a >= 0.85), preserve that crisp white/dark file pane while keeping the outer window & sidebar pure Liquid Glass.
+            let prev_content_a = p.content_bg.a;
+            let (win_a, content_a) = glass_washes(p.dark, crate::settings::hg_surface());
+            if prev_content_a >= 0.85 {
+                // Bright luminous silvery-white (light) / smoked-obsidian (dark) frosted glass for sidebar & chrome,
+                // paired with a crisp opaque-feeling white/dark file pane — matching macOS 27 Golden Gate Finder.
+                p.window_bg.a = if p.dark { 0.52 } else { 0.62 };
+                p.content_bg.a = if p.dark { 0.95 } else { 0.98 };
+                p.titlebar_bg.a = 0.0;
+            } else {
+                p.window_bg.a = win_a;
+                p.content_bg.a = content_a;
+            }
             p.sidebar_bg.a = 0.0;
             if explorer_look {
                 p.titlebar_bg.a = 0.0;
@@ -534,6 +547,7 @@ impl Palette {
             labels: caption_labels(),
             height,
             content: content.into_any_element(),
+            macos_traffic_lights: crate::settings::macos_window_controls(),
         }
     }
 
